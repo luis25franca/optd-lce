@@ -257,6 +257,12 @@ fn cardinality_profile(
     analyses: &mut AnalysisContext,
     op: Operator,
 ) -> OptimizeResult<CardinalityProfile> {
+    #[cfg(feature = "lce")]
+    if crate::lce::is_lce_active_for(analyses)
+        && let Ok(profile) = analyses.get::<crate::lce::LceCardinalityEstimation>(ctx, op)
+    {
+        return Ok(profile);
+    }
     analyses
         .get::<CardinalityEstimationV1>(ctx, op)
         .map_err(|err| OptimizeError::PassError {

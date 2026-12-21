@@ -6,11 +6,13 @@ edition = "2024"
 [features]
 default = ["serde"]
 serde = ["dep:serde", "dep:serde_json", "arrow-schema/serde", "optd-sketches/serde"]
+lce = ["dep:lce"]
 
 [dependencies]
 anstyle = "1.0"
 arrow-schema = "60.2.0"
 fixedbitset = "0.5"
+lce = { path = "../../lce", optional = true }
 optd-sketches = { path = "../sketches", default-features = false }
 serde = { version = "1.0", features = ["derive", "rc"], optional = true }
 serde_json = { version = "1.0", optional = true }

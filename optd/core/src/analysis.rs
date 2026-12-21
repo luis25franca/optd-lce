@@ -606,6 +606,8 @@ pub struct AnalysisContext {
     /// Query-local base-column sketches. Derived operator statistics remain owned by their
     /// demand-driven analyses; a future catalog cache can populate this same boundary.
     column_sketches: ColumnSketchStore,
+    #[cfg(feature = "lce")]
+    lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
 }
 
 impl AnalysisContext {
@@ -616,7 +618,35 @@ impl AnalysisContext {
             catalog,
             cardinality_config: CardinalityEstimationConfig::default(),
             column_sketches: BTreeMap::new(),
+            #[cfg(feature = "lce")]
+            lce_estimator: None,
         }
+    }
+
+    /// Attaches a context-local learned cardinality estimator for this analysis context.
+    #[cfg(feature = "lce")]
+    pub fn with_lce_estimator(
+        mut self,
+        estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
+    ) -> Self {
+        self.set_lce_estimator(estimator);
+        self
+    }
+
+    /// Replaces the context-local learned cardinality estimator and invalidates cached analyses.
+    #[cfg(feature = "lce")]
+    pub fn set_lce_estimator(
+        &mut self,
+        estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
+    ) {
+        self.lce_estimator = estimator;
+        self.clear();
+    }
+
+    /// Returns the context-local learned cardinality estimator, if configured.
+    #[cfg(feature = "lce")]
+    pub fn lce_estimator(&self) -> Option<&Arc<lce::estimator::CardinalityEstimator>> {
+        self.lce_estimator.as_ref()
     }
 
     /// Uses explicit V1 fallback assumptions for this analysis context.
@@ -703,12 +733,15 @@ impl AnalysisContext {
         catalog: Arc<dyn Catalog>,
         cardinality_config: CardinalityEstimationConfig,
         column_sketches: ColumnSketchStore,
+        #[cfg(feature = "lce")] lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
     ) -> Self {
         Self {
             analyses: AnalysisRegistry::new(),
             catalog,
             cardinality_config,
             column_sketches,
+            #[cfg(feature = "lce")]
+            lce_estimator,
         }
     }
 
@@ -724,6 +757,8 @@ impl AnalysisContext {
             catalog: Arc::clone(&self.catalog),
             cardinality_config: self.cardinality_config,
             column_sketches: self.column_sketches.clone(),
+            #[cfg(feature = "lce")]
+            lce_estimator: self.lce_estimator.clone(),
         }
     }
 

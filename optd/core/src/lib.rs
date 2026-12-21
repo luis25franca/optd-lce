@@ -10,6 +10,8 @@ mod display;
 #[cfg(test)]
 mod formatter_tests;
 pub mod hypergraph;
+#[cfg(feature = "lce")]
+pub mod lce;
 pub mod optimize;
 pub mod physical;
 pub mod statistics;
@@ -41,6 +43,12 @@ pub use display::{
 pub use hypergraph::{
     Hyperedge, HyperedgeJoinType, HypergraphNode, HypergraphOf, JoinGroupOf, NodeId, NodeSet,
     QueryHypergraph, build_hypergraph, nodeset_iter, nodeset_min, nodeset_singleton,
+};
+#[cfg(feature = "lce")]
+pub use lce::{
+    LceCardinalityEstimation, LceFeatureExtractor, LceFeatures, LceGlobalState, LceStats,
+    extract_catalog_key_constraints, is_lce_active, is_lce_active_for, is_use_lce_enabled,
+    lce_global_state, lce_stats, reset_lce_stats, set_use_lce,
 };
 pub use optimize::{
     Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
@@ -836,6 +844,8 @@ pub struct PlannedQuery {
     pub catalog: Arc<dyn Catalog>,
     cardinality_config: CardinalityEstimationConfig,
     column_sketches: analysis::ColumnSketchStore,
+    #[cfg(feature = "lce")]
+    lce_estimator: Option<Arc<::lce::estimator::CardinalityEstimator>>,
 }
 
 impl PlannedQuery {
@@ -846,7 +856,25 @@ impl PlannedQuery {
             catalog,
             cardinality_config: CardinalityEstimationConfig::default(),
             column_sketches: Default::default(),
+            #[cfg(feature = "lce")]
+            lce_estimator: None,
         }
+    }
+
+    /// Attaches a context-local learned cardinality estimator for subsequent analyses.
+    #[cfg(feature = "lce")]
+    pub fn with_lce_estimator(
+        mut self,
+        estimator: Option<Arc<::lce::estimator::CardinalityEstimator>>,
+    ) -> Self {
+        self.lce_estimator = estimator;
+        self
+    }
+
+    /// Returns the context-local learned cardinality estimator retained with this plan.
+    #[cfg(feature = "lce")]
+    pub fn lce_estimator(&self) -> Option<&Arc<::lce::estimator::CardinalityEstimator>> {
+        self.lce_estimator.as_ref()
     }
 
     /// Uses explicit V1 cardinality fallback assumptions for later analysis.
@@ -872,6 +900,8 @@ impl PlannedQuery {
             Arc::clone(&self.catalog),
             self.cardinality_config,
             self.column_sketches.clone(),
+            #[cfg(feature = "lce")]
+            self.lce_estimator.clone(),
         )
     }
 
@@ -916,6 +946,8 @@ impl OptimizerContext {
             catalog: Arc::clone(self.analyses.catalog()),
             cardinality_config: self.analyses.cardinality_estimation_config(),
             column_sketches: self.analyses.planned_sketches(),
+            #[cfg(feature = "lce")]
+            lce_estimator: self.analyses.lce_estimator().cloned(),
         }
     }
 }
@@ -1108,12 +1140,15 @@ impl QueryContext {
         pass_name: impl Into<String>,
         analyses: AnalysisContext,
     ) -> OptimizerVisualizerPass {
-        let node = QueryFormatter::with_config_and_analyses(
-            self,
-            QueryFormatConfig::new().with_analysis::<CardinalityEstimationV1>(),
-            analyses,
-        )
-        .format();
+        #[cfg(feature = "lce")]
+        let config = if crate::lce::is_lce_active_for(&analyses) {
+            QueryFormatConfig::new().with_analysis::<LceCardinalityEstimation>()
+        } else {
+            QueryFormatConfig::new().with_analysis::<CardinalityEstimationV1>()
+        };
+        #[cfg(not(feature = "lce"))]
+        let config = QueryFormatConfig::new().with_analysis::<CardinalityEstimationV1>();
+        let node = QueryFormatter::with_config_and_analyses(self, config, analyses).format();
         OptimizerVisualizerPass::new(pass_name, OptimizerVisualizerNode::from_display_node(&node))
     }
 
@@ -1341,6 +1376,15 @@ impl DisplayableOperatorAnalysis for AvailableColumns {
 }
 
 impl DisplayableOperatorAnalysis for CardinalityEstimationV1 {
+    const DISPLAY_KEY: &'static str = "estimated_rows";
+
+    fn format_output(_formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue {
+        DisplayValue::Atom(output.rows.value.to_string())
+    }
+}
+
+#[cfg(feature = "lce")]
+impl DisplayableOperatorAnalysis for LceCardinalityEstimation {
     const DISPLAY_KEY: &'static str = "estimated_rows";
 
     fn format_output(_formatter: &QueryFormatter<'_>, output: Self::Value) -> DisplayValue {

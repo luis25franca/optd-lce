@@ -1,0 +1,1579 @@
+//! Learned cardinality estimation (MSCN & JGMP) integration for `optd-core`.
+
+use std::any::Any;
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+
+use crate::analysis::{
+    Analysis, AnalysisResult, Analyzable, AvailableColumns, CachedAnalysis,
+    CardinalityEstimationV1, CardinalityProfile, OperatorAnalysisState, typed_analysis,
+};
+use crate::{
+    AnalysisContext, BinaryOp, Column, Expr, ExprData, NaryOp, Operator, OperatorData,
+    QueryContext, ScalarValue, UnaryOp,
+};
+use lce::estimator::{BitmapType, CardinalityEstimator, SubplanQuery};
+use lce::featurizer::{Predicate, PredicateValue};
+use lce::replay_buffer::{QueryExperience, ReservoirReplayBuffer};
+
+// 0 = unset (read `OPTD_USE_LCE` once, default enabled), 1 = disabled, 2 = enabled.
+static USE_LCE_STATE: AtomicU8 = AtomicU8::new(0);
+// Fast-path flag tracking whether an estimator is currently installed in `LCE_STATE`.
+static HAS_ESTIMATOR: AtomicBool = AtomicBool::new(false);
+// Ensures `OPTD_LCE_MODEL_PATH` is checked once lazily even before `lce_global_state()` is called.
+static STARTUP_LCE_CHECKED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn ensure_startup_model_checked() {
+    if !STARTUP_LCE_CHECKED.load(Ordering::Relaxed) {
+        STARTUP_LCE_CHECKED.store(true, Ordering::Relaxed);
+        if lce::paths::lce_paths().model_path.is_some() {
+            let _ = lce_global_state();
+        }
+    }
+}
+
+// Lock-free instrumentation counters for LCE hit/fallback/passthrough diagnostics.
+static LCE_HITS: AtomicU64 = AtomicU64::new(0);
+static LCE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static LCE_PASSTHROUGHS: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of LCE estimation lookup counters.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LceStats {
+    pub hits: u64,
+    pub fallbacks: u64,
+    pub passthroughs: u64,
+}
+
+impl LceStats {
+    /// Fraction of modeled lookups served by the learned estimator (`hits / (hits + fallbacks)`).
+    pub fn hit_rate(&self) -> f64 {
+        let denom = self.hits + self.fallbacks;
+        if denom == 0 {
+            0.0
+        } else {
+            self.hits as f64 / denom as f64
+        }
+    }
+}
+
+/// Returns the current LCE instrumentation counters.
+pub fn lce_stats() -> LceStats {
+    LceStats {
+        hits: LCE_HITS.load(Ordering::Relaxed),
+        fallbacks: LCE_FALLBACKS.load(Ordering::Relaxed),
+        passthroughs: LCE_PASSTHROUGHS.load(Ordering::Relaxed),
+    }
+}
+
+/// Resets all LCE instrumentation counters to zero.
+pub fn reset_lce_stats() {
+    LCE_HITS.store(0, Ordering::Relaxed);
+    LCE_FALLBACKS.store(0, Ordering::Relaxed);
+    LCE_PASSTHROUGHS.store(0, Ordering::Relaxed);
+}
+
+/// Sets whether learned cardinality estimation (MSCN / JGMP) is enabled in-process.
+///
+/// Updates a lock-free atomic read on every hot-path cost/cardinality lookup.
+pub fn set_use_lce(enabled: bool) {
+    USE_LCE_STATE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+/// Returns whether learned cardinality estimation is enabled (`set_use_lce` or
+/// `OPTD_USE_LCE`). Defaults to `true` when unset.
+pub fn is_use_lce_enabled() -> bool {
+    match USE_LCE_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            static ENV_DEFAULT: OnceLock<bool> = OnceLock::new();
+            *ENV_DEFAULT.get_or_init(|| {
+                if let Ok(v) = std::env::var("OPTD_USE_LCE") {
+                    return v != "0" && !v.eq_ignore_ascii_case("false");
+                }
+                true
+            })
+        }
+    }
+}
+
+/// Returns `true` when LCE is enabled AND a learned estimator is currently installed.
+#[inline]
+pub fn is_lce_active() -> bool {
+    if !is_use_lce_enabled() {
+        return false;
+    }
+    ensure_startup_model_checked();
+    HAS_ESTIMATOR.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when LCE is enabled AND either `analyses` carries a context-local
+/// estimator or a global estimator is installed.
+#[inline]
+pub fn is_lce_active_for(analyses: &AnalysisContext) -> bool {
+    if !is_use_lce_enabled() {
+        return false;
+    }
+    if analyses.lce_estimator().is_some() {
+        return true;
+    }
+    ensure_startup_model_checked();
+    HAS_ESTIMATOR.load(Ordering::Relaxed)
+}
+
+/// Lightweight borrowed `alias -> real table instance` tracker populated bottom-up
+/// from `Rename` / `Scan` subtrees, assigning `<table>_2`, `<table>_3`, ... on self-joins.
+///
+/// Avoids per-call `HashMap`/`HashSet` creation and per-column `String` clones on the
+/// hot cardinality-estimation path.
+struct AliasResolution<'a> {
+    instances: Vec<Cow<'a, str>>,
+    alias_to_instance: Vec<(&'a str, u16)>,
+    scans: Vec<(Operator, u16)>,
+    col_to_instance: Vec<(Column, u16)>,
+    has_self_join: bool,
+}
+
+impl<'a> Default for AliasResolution<'a> {
+    fn default() -> Self {
+        Self {
+            instances: Vec::with_capacity(8),
+            alias_to_instance: Vec::with_capacity(8),
+            scans: Vec::with_capacity(8),
+            col_to_instance: Vec::new(),
+            has_self_join: false,
+        }
+    }
+}
+
+#[inline]
+fn join_qual_col(prefix: &str, name: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 1 + name.len());
+    out.push_str(prefix);
+    out.push('.');
+    out.push_str(name);
+    out
+}
+
+impl<'a> AliasResolution<'a> {
+    fn alloc_instance(&mut self, base_table: &'a str) -> u16 {
+        if !self.instances.iter().any(|s| s.as_ref() == base_table) {
+            let id = self.instances.len() as u16;
+            self.instances.push(Cow::Borrowed(base_table));
+            return id;
+        }
+        self.has_self_join = true;
+        let mut k = 2usize;
+        loop {
+            let candidate = format!("{base_table}_{k}");
+            if !self
+                .instances
+                .iter()
+                .any(|s| s.as_ref() == candidate.as_str())
+            {
+                let id = self.instances.len() as u16;
+                self.instances.push(Cow::Owned(candidate));
+                return id;
+            }
+            k += 1;
+        }
+    }
+
+    #[inline]
+    fn record_alias(&mut self, alias: &'a str, inst_id: u16) {
+        if let Some((_, existing)) = self.alias_to_instance.iter_mut().find(|(a, _)| *a == alias) {
+            *existing = inst_id;
+        } else {
+            self.alias_to_instance.push((alias, inst_id));
+        }
+    }
+
+    fn resolve_column_instance(&self, col: Column, ctx: &QueryContext) -> Option<u16> {
+        if !self.col_to_instance.is_empty()
+            && let Some(&(_, inst_id)) = self.col_to_instance.iter().find(|(c, _)| *c == col)
+        {
+            return Some(inst_id);
+        }
+        let qual = col.get(ctx).qualifier.as_deref();
+        if let Some(q) = qual
+            && let Some(&(_, inst_id)) = self.alias_to_instance.iter().find(|(a, _)| *a == q)
+        {
+            return Some(inst_id);
+        }
+        if self.has_self_join {
+            for &(scan_op, inst_id) in &self.scans {
+                if let OperatorData::Scan(s) = scan_op.get(ctx)
+                    && s.columns.contains(&col)
+                {
+                    return Some(inst_id);
+                }
+            }
+        }
+        if let Some(q) = qual
+            && let Some(idx) = self.instances.iter().position(|s| s.as_ref() == q)
+        {
+            return Some(idx as u16);
+        }
+        None
+    }
+
+    fn resolve_column(&self, col: Column, ctx: &QueryContext, single_inst: Option<u16>) -> String {
+        let data = col.get(ctx);
+        if let Some(id) = single_inst {
+            return join_qual_col(&self.instances[id as usize], &data.name);
+        }
+        if let Some(id) = self.resolve_column_instance(col, ctx) {
+            return join_qual_col(&self.instances[id as usize], &data.name);
+        }
+        match &data.qualifier {
+            Some(qual) => join_qual_col(qual, &data.name),
+            None => data.name.clone(),
+        }
+    }
+}
+
+/// Extracted relational features for learned cardinality estimation.
+#[derive(Debug, Default, Clone)]
+pub struct LceFeatures {
+    pub tables: Vec<String>,
+    pub joins: Vec<String>,
+    pub predicates: Vec<Predicate>,
+    /// `true` when the subtree contains operators outside SPJ inner-join scope
+    /// (`Aggregation`, `Limit`, `TableFunction`, `ConstScan`, or non-inner `Join`).
+    pub unsupported: bool,
+}
+
+/// Helper for extracting relational features from optd IR.
+pub struct LceFeatureExtractor;
+
+impl LceFeatureExtractor {
+    /// Extracts MSCN/JGMP features from an operator subtree in `ctx`.
+    pub fn extract(op: Operator, ctx: &QueryContext) -> LceFeatures {
+        let mut features = LceFeatures::default();
+        let mut aliases = AliasResolution::default();
+        Self::extract_inner(op, ctx, None, &mut aliases, &mut features);
+        features.tables = aliases.instances.into_iter().map(Cow::into_owned).collect();
+        features.tables.sort_unstable();
+        features.joins.sort_unstable();
+        features.joins.dedup();
+        features
+    }
+
+    fn extract_inner<'a>(
+        op: Operator,
+        ctx: &'a QueryContext,
+        active_alias: Option<&'a str>,
+        aliases: &mut AliasResolution<'a>,
+        features: &mut LceFeatures,
+    ) -> Option<u16> {
+        match op.get(ctx) {
+            OperatorData::Scan(scan) => {
+                let inst_id = aliases.alloc_instance(scan.table.table());
+                aliases.scans.push((op, inst_id));
+                if let Some(alias) = active_alias {
+                    aliases.record_alias(alias, inst_id);
+                }
+                Some(inst_id)
+            }
+            OperatorData::Selection(sel) => {
+                let child_inst =
+                    Self::extract_inner(sel.input, ctx, active_alias, aliases, features);
+                Self::extract_predicates_from_expr(
+                    sel.predicate,
+                    ctx,
+                    aliases,
+                    child_inst,
+                    features,
+                );
+                child_inst
+            }
+            OperatorData::Join(join) => {
+                if join.join_type != crate::JoinType::Inner {
+                    features.unsupported = true;
+                    return None;
+                }
+                Self::extract_inner(join.outer, ctx, None, aliases, features);
+                Self::extract_inner(join.inner, ctx, None, aliases, features);
+                Self::extract_join_conditions(join.on, ctx, aliases, features);
+                None
+            }
+            OperatorData::CrossProduct(cross) => {
+                Self::extract_inner(cross.outer, ctx, None, aliases, features);
+                Self::extract_inner(cross.inner, ctx, None, aliases, features);
+                None
+            }
+            OperatorData::Map(map) => {
+                Self::extract_inner(map.input, ctx, active_alias, aliases, features)
+            }
+            OperatorData::Aggregation(_)
+            | OperatorData::Limit(_)
+            | OperatorData::TableFunction(_)
+            | OperatorData::ConstScan(_) => {
+                features.unsupported = true;
+                None
+            }
+            OperatorData::Sort(sort) => {
+                Self::extract_inner(sort.input, ctx, active_alias, aliases, features)
+            }
+            OperatorData::Projection(proj) => {
+                Self::extract_inner(proj.input, ctx, active_alias, aliases, features)
+            }
+            OperatorData::Output(out) => {
+                Self::extract_inner(out.input, ctx, active_alias, aliases, features)
+            }
+            OperatorData::Rename(rename) => {
+                let child_inst =
+                    Self::extract_inner(rename.input, ctx, Some(&rename.alias), aliases, features);
+                if let Some(inst_id) = child_inst {
+                    aliases.record_alias(&rename.alias, inst_id);
+                    Some(inst_id)
+                } else {
+                    for &(renamed_col, orig_col) in &rename.defs {
+                        if let Some(inst_id) = aliases.resolve_column_instance(orig_col, ctx) {
+                            aliases.col_to_instance.push((renamed_col, inst_id));
+                        }
+                    }
+                    None
+                }
+            }
+            OperatorData::Gather(gather) => {
+                Self::extract_inner(gather.input, ctx, active_alias, aliases, features)
+            }
+            OperatorData::GatherMerge(gather) => {
+                Self::extract_inner(gather.input, ctx, active_alias, aliases, features)
+            }
+        }
+    }
+
+    fn try_extract_in_list(
+        exprs: &[Expr],
+        ctx: &QueryContext,
+    ) -> Option<(Column, Vec<PredicateValue>)> {
+        if exprs.is_empty() {
+            return None;
+        }
+        let mut target_col: Option<Column> = None;
+        let mut values = Vec::with_capacity(exprs.len());
+
+        for e in exprs {
+            if let ExprData::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } = e.get(ctx)
+            {
+                let col_opt = Self::unwrap_column_ref(*left, ctx)
+                    .or_else(|| Self::unwrap_column_ref(*right, ctx));
+                let lit_opt =
+                    Self::unwrap_literal(*right, ctx).or_else(|| Self::unwrap_literal(*left, ctx));
+
+                if let (Some(col), Some(lit)) = (col_opt, lit_opt) {
+                    if let Some(prev_col) = target_col {
+                        if prev_col != col {
+                            return None;
+                        }
+                    } else {
+                        target_col = Some(col);
+                    }
+                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                        values.push(val);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+
+        target_col.map(|col| (col, values))
+    }
+
+    fn try_extract_general_or(
+        exprs: &[Expr],
+        ctx: &QueryContext,
+        aliases: &AliasResolution<'_>,
+        single_inst: Option<u16>,
+    ) -> Option<Predicate> {
+        if exprs.is_empty() {
+            return None;
+        }
+        let mut owner: Option<String> = None;
+        let mut encoded_branches = Vec::with_capacity(exprs.len());
+
+        for &branch in exprs {
+            let mut branch_feats = LceFeatures::default();
+            Self::extract_predicates_from_expr(
+                branch,
+                ctx,
+                aliases,
+                single_inst,
+                &mut branch_feats,
+            );
+            if branch_feats.predicates.is_empty() {
+                return None;
+            }
+            let mut encoded_preds = Vec::with_capacity(branch_feats.predicates.len());
+            for p in branch_feats.predicates {
+                let tbl = p
+                    .column
+                    .split('.')
+                    .next()
+                    .unwrap_or(p.column.as_str())
+                    .to_string();
+                match &owner {
+                    Some(existing) if existing != &tbl => return None,
+                    None => owner = Some(tbl),
+                    _ => {}
+                }
+                let mut map = std::collections::HashMap::new();
+                map.insert("col".to_string(), PredicateValue::Str(p.column));
+                map.insert("op".to_string(), PredicateValue::Str(p.operator));
+                map.insert("val".to_string(), p.value);
+                encoded_preds.push(PredicateValue::Dict(map));
+            }
+            encoded_branches.push(PredicateValue::List(encoded_preds));
+        }
+
+        Some(Predicate {
+            column: owner?,
+            operator: "or".to_string(),
+            value: PredicateValue::List(encoded_branches),
+        })
+    }
+
+    fn extract_predicates_from_expr(
+        expr: Expr,
+        ctx: &QueryContext,
+        aliases: &AliasResolution<'_>,
+        single_inst: Option<u16>,
+        features: &mut LceFeatures,
+    ) {
+        match expr.get(ctx) {
+            ExprData::Nary {
+                op: NaryOp::And,
+                exprs,
+            } => {
+                for e in exprs {
+                    Self::extract_predicates_from_expr(*e, ctx, aliases, single_inst, features);
+                }
+            }
+            ExprData::Nary {
+                op: NaryOp::Or,
+                exprs,
+            } => {
+                if let Some((col, values)) = Self::try_extract_in_list(exprs, ctx) {
+                    let col_name = aliases.resolve_column(col, ctx, single_inst);
+                    features.predicates.push(Predicate {
+                        column: col_name,
+                        operator: "in".to_string(),
+                        value: PredicateValue::List(values),
+                    });
+                } else if let Some(or_pred) =
+                    Self::try_extract_general_or(exprs, ctx, aliases, single_inst)
+                {
+                    features.predicates.push(or_pred);
+                }
+            }
+            ExprData::Unary { op, expr: inner } => match op {
+                UnaryOp::Not => {
+                    if let ExprData::Nary {
+                        op: NaryOp::Or,
+                        exprs,
+                    } = inner.get(ctx)
+                        && let Some((col, values)) = Self::try_extract_in_list(exprs, ctx)
+                    {
+                        let col_name = aliases.resolve_column(col, ctx, single_inst);
+                        features.predicates.push(Predicate {
+                            column: col_name,
+                            operator: "not_in".to_string(),
+                            value: PredicateValue::List(values),
+                        });
+                    }
+                }
+                UnaryOp::IsNull => {
+                    if let Some(col) = Self::unwrap_column_ref(*inner, ctx) {
+                        let col_name = aliases.resolve_column(col, ctx, single_inst);
+                        features.predicates.push(Predicate {
+                            column: col_name,
+                            operator: "is_null".to_string(),
+                            value: PredicateValue::Null,
+                        });
+                    }
+                }
+                UnaryOp::IsNotNull => {
+                    if let Some(col) = Self::unwrap_column_ref(*inner, ctx) {
+                        let col_name = aliases.resolve_column(col, ctx, single_inst);
+                        features.predicates.push(Predicate {
+                            column: col_name,
+                            operator: "is_not_null".to_string(),
+                            value: PredicateValue::Null,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            ExprData::Binary { op, left, right } => {
+                let (col_opt, lit_opt, flipped) = if let (Some(col), Some(lit)) = (
+                    Self::unwrap_column_ref(*left, ctx),
+                    Self::unwrap_literal(*right, ctx),
+                ) {
+                    (Some(col), Some(lit), false)
+                } else if let (Some(col), Some(lit)) = (
+                    Self::unwrap_column_ref(*right, ctx),
+                    Self::unwrap_literal(*left, ctx),
+                ) {
+                    (Some(col), Some(lit), true)
+                } else {
+                    (None, None, false)
+                };
+
+                let op_str = match op {
+                    BinaryOp::Eq => "=",
+                    BinaryOp::NotEq => "!=",
+                    BinaryOp::Lt => {
+                        if flipped {
+                            ">"
+                        } else {
+                            "<"
+                        }
+                    }
+                    BinaryOp::LtEq => {
+                        if flipped {
+                            ">="
+                        } else {
+                            "<="
+                        }
+                    }
+                    BinaryOp::Gt => {
+                        if flipped {
+                            "<"
+                        } else {
+                            ">"
+                        }
+                    }
+                    BinaryOp::GtEq => {
+                        if flipped {
+                            "<="
+                        } else {
+                            ">="
+                        }
+                    }
+                    _ => return,
+                };
+
+                if let (Some(col), Some(lit)) = (col_opt, lit_opt) {
+                    let col_name = aliases.resolve_column(col, ctx, single_inst);
+                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                        features.predicates.push(Predicate {
+                            column: col_name,
+                            operator: op_str.to_string(),
+                            value: val,
+                        });
+                    }
+                }
+            }
+            ExprData::Like {
+                negated,
+                expr: inner_expr,
+                pattern,
+                case_insensitive,
+            } => {
+                let col = Self::unwrap_column_ref(*inner_expr, ctx);
+                let lit = Self::unwrap_literal(*pattern, ctx);
+                if let (Some(col), Some(lit)) = (col, lit) {
+                    let col_name = aliases.resolve_column(col, ctx, single_inst);
+                    let op_str = match (*negated, *case_insensitive) {
+                        (false, false) => "like",
+                        (true, false) => "not_like",
+                        (false, true) => "ilike",
+                        (true, true) => "not_ilike",
+                    };
+                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                        features.predicates.push(Predicate {
+                            column: col_name,
+                            operator: op_str.to_string(),
+                            value: val,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_join_conditions(
+        expr: Expr,
+        ctx: &QueryContext,
+        aliases: &AliasResolution<'_>,
+        features: &mut LceFeatures,
+    ) {
+        match expr.get(ctx) {
+            ExprData::Nary {
+                op: NaryOp::And,
+                exprs,
+            } => {
+                for e in exprs {
+                    Self::extract_join_conditions(*e, ctx, aliases, features);
+                }
+            }
+            ExprData::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } => {
+                let col1 = Self::unwrap_column_ref(*left, ctx);
+                let col2 = Self::unwrap_column_ref(*right, ctx);
+                if let (Some(c1), Some(c2)) = (col1, col2) {
+                    let mut col1_name = aliases.resolve_column(c1, ctx, None);
+                    let mut col2_name = aliases.resolve_column(c2, ctx, None);
+                    if col1_name <= col2_name {
+                        col1_name.reserve(3 + col2_name.len());
+                        col1_name.push_str(" = ");
+                        col1_name.push_str(&col2_name);
+                        features.joins.push(col1_name);
+                    } else {
+                        col2_name.reserve(3 + col1_name.len());
+                        col2_name.push_str(" = ");
+                        col2_name.push_str(&col1_name);
+                        features.joins.push(col2_name);
+                    }
+                } else {
+                    Self::extract_predicates_from_expr(expr, ctx, aliases, None, features);
+                }
+            }
+            _ => {
+                Self::extract_predicates_from_expr(expr, ctx, aliases, None, features);
+            }
+        }
+    }
+
+    fn unwrap_column_ref(expr: Expr, ctx: &QueryContext) -> Option<Column> {
+        match expr.get(ctx) {
+            ExprData::ColumnRef(col) => Some(*col),
+            ExprData::Cast { expr: inner, .. } => Self::unwrap_column_ref(*inner, ctx),
+            _ => None,
+        }
+    }
+
+    fn unwrap_literal(expr: Expr, ctx: &QueryContext) -> Option<&ScalarValue> {
+        match expr.get(ctx) {
+            ExprData::Literal(lit) => Some(lit),
+            ExprData::Cast { expr: inner, .. } => Self::unwrap_literal(*inner, ctx),
+            _ => None,
+        }
+    }
+
+    fn scalar_to_predicate_value(scalar: &ScalarValue) -> Option<PredicateValue> {
+        match scalar {
+            ScalarValue::Int32(v) => Some(PredicateValue::Int(*v as i64)),
+            ScalarValue::Int64(v) => Some(PredicateValue::Int(*v)),
+            ScalarValue::Float64(v) => Some(PredicateValue::Float(*v)),
+            ScalarValue::Decimal128 { value, scale, .. } => {
+                let f = *value as f64 / 10f64.powi(*scale as i32);
+                Some(PredicateValue::Float(f))
+            }
+            ScalarValue::Utf8(v) => Some(PredicateValue::Str(v.clone())),
+            ScalarValue::Date32(v) => Some(PredicateValue::Int(*v as i64)),
+            ScalarValue::Boolean(b) => Some(PredicateValue::Int(if *b { 1 } else { 0 })),
+            _ => None,
+        }
+    }
+}
+
+/// Single-column primary-key constraint `(table, column)`.
+pub type PrimaryKeySpec = (String, String);
+
+/// Single-column foreign-key constraint `(fk_table, fk_col, pk_table, pk_col)`.
+pub type ForeignKeySpec = (String, String, String, String);
+
+fn parse_table_ref(table: &str) -> crate::TableRef {
+    let parts: Vec<&str> = table.split('.').map(str::trim).collect();
+    match parts.as_slice() {
+        [cat, sch, tbl] if !cat.is_empty() && !sch.is_empty() && !tbl.is_empty() => {
+            crate::TableRef::full(*cat, *sch, *tbl)
+        }
+        [sch, tbl] if !sch.is_empty() && !tbl.is_empty() => crate::TableRef::partial(*sch, *tbl),
+        _ => crate::TableRef::bare(table.trim()),
+    }
+}
+
+/// Extracts single-column unique/primary-key and foreign-key relationships from
+/// `catalog` for the requested table names (bare, `schema.table`, or `catalog.schema.table`).
+///
+/// Returns `(primary_keys, foreign_keys)` where:
+/// - `primary_keys` holds `(table_name, column_name)` pairs.
+/// - `foreign_keys` holds `(fk_table, fk_col, pk_table, pk_col)` tuples.
+pub fn extract_catalog_key_constraints(
+    catalog: &dyn crate::Catalog,
+    tables: &[String],
+) -> (Vec<PrimaryKeySpec>, Vec<ForeignKeySpec>) {
+    let mut primary_keys = Vec::new();
+    let mut foreign_keys = Vec::new();
+
+    for table in tables {
+        let table_ref = parse_table_ref(table);
+        let Ok(meta) = catalog.table_by_ref(&table_ref) else {
+            continue;
+        };
+        let Some(ref stats) = meta.statistics else {
+            continue;
+        };
+        let bare_table = table_ref.table().to_string();
+        for uk in &stats.constraints.unique_keys {
+            if let [col] = uk.columns() {
+                primary_keys.push((bare_table.clone(), col.clone()));
+            }
+        }
+        for fk in &stats.constraints.foreign_keys {
+            if let ([local_col], [ref_col]) = (fk.columns(), fk.referenced_columns()) {
+                foreign_keys.push((
+                    bare_table.clone(),
+                    local_col.clone(),
+                    fk.referenced_table.table().to_string(),
+                    ref_col.clone(),
+                ));
+            }
+        }
+    }
+
+    (primary_keys, foreign_keys)
+}
+
+/// Global LCE state maintaining the shared MSCN/JGMP model and replay buffer.
+pub struct LceGlobalState {
+    pub estimator: RwLock<Option<Arc<CardinalityEstimator>>>,
+    pub replay_buffer: Mutex<ReservoirReplayBuffer>,
+}
+
+impl Default for LceGlobalState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LceGlobalState {
+    pub fn new() -> Self {
+        let capacity = std::env::var("OPTD_REPLAY_CAPACITY")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let retrain_interval = std::env::var("OPTD_RETRAIN_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10);
+
+        let estimator = lce::paths::lce_paths().model_path.and_then(|path| {
+            if !path.exists() {
+                eprintln!("[LCE] OPTD_LCE_MODEL_PATH does not exist: {:?}", path);
+                return None;
+            }
+            match CardinalityEstimator::load_checkpoint(&path) {
+                Ok(est) => Some(Arc::new(est)),
+                Err(e) => {
+                    eprintln!("[LCE] Failed to load OPTD_LCE_MODEL_PATH {:?}: {e}", path);
+                    None
+                }
+            }
+        });
+
+        HAS_ESTIMATOR.store(estimator.is_some(), Ordering::Relaxed);
+
+        Self {
+            estimator: RwLock::new(estimator),
+            replay_buffer: Mutex::new(ReservoirReplayBuffer::new(capacity, retrain_interval)),
+        }
+    }
+
+    /// Returns a cloned handle to the currently installed global estimator, if any.
+    #[inline]
+    pub fn estimator(&self) -> Option<Arc<CardinalityEstimator>> {
+        self.estimator.read().unwrap().clone()
+    }
+
+    /// Installs or clears the active learned cardinality estimator.
+    pub fn set_estimator(&self, estimator: Option<CardinalityEstimator>) {
+        self.set_shared_estimator(estimator.map(Arc::new));
+    }
+
+    /// Installs or clears a shared learned cardinality estimator handle.
+    pub fn set_shared_estimator(&self, estimator: Option<Arc<CardinalityEstimator>>) {
+        HAS_ESTIMATOR.store(estimator.is_some(), Ordering::Relaxed);
+        *self.estimator.write().unwrap() = estimator;
+    }
+
+    /// Records query observation experience for online learning.
+    pub fn record_experience(&self, experience: QueryExperience) -> bool {
+        let mut buffer = self.replay_buffer.lock().unwrap();
+        buffer.add_query(experience)
+    }
+
+    /// Loads an MSCN/JGMP model from disk and installs it as the active estimator.
+    pub fn load_model(&self, path: &str, bitmap_type: BitmapType) -> Result<(), String> {
+        let est = CardinalityEstimator::load(path, bitmap_type).map_err(|e| e.to_string())?;
+        self.set_estimator(Some(est));
+        Ok(())
+    }
+}
+
+static LCE_STATE: OnceLock<LceGlobalState> = OnceLock::new();
+
+/// Returns the process-wide shared LCE state.
+pub fn lce_global_state() -> &'static LceGlobalState {
+    LCE_STATE.get_or_init(LceGlobalState::new)
+}
+
+/// An `Analyzable` pass providing learned MSCN/JGMP cardinality estimation.
+///
+/// Operators outside SPJ inner-join scope (`Aggregation`, `Limit`,
+/// `ConstScan`, `TableFunction`, non-inner `Join`, and wrappers above them)
+/// fall through to [`CardinalityEstimationV1`].
+/// When the model returns a prediction, column profiles use lightweight
+/// unknown metadata rather than recomputing V1 profiles.
+#[derive(Default)]
+pub struct LceCardinalityEstimation {
+    state: OperatorAnalysisState<Arc<CardinalityProfile>>,
+}
+
+impl CachedAnalysis for LceCardinalityEstimation {
+    type Output = Arc<CardinalityProfile>;
+
+    fn state(&self) -> &OperatorAnalysisState<Self::Output> {
+        &self.state
+    }
+
+    fn compute(
+        &self,
+        ctx: &QueryContext,
+        analyses: &mut AnalysisContext,
+        op: Operator,
+    ) -> AnalysisResult<Self::Output> {
+        // Fall through to analytical estimates for operators outside MSCN/JGMP scope.
+        if matches!(
+            op.get(ctx),
+            OperatorData::Aggregation(_)
+                | OperatorData::Limit(_)
+                | OperatorData::ConstScan(_)
+                | OperatorData::TableFunction(_)
+        ) {
+            LCE_PASSTHROUGHS.fetch_add(1, Ordering::Relaxed);
+            return CardinalityEstimationV1::get_shared(ctx, analyses, op);
+        }
+
+        let features = LceFeatureExtractor::extract(op, ctx);
+        if features.unsupported {
+            LCE_PASSTHROUGHS.fetch_add(1, Ordering::Relaxed);
+            return CardinalityEstimationV1::get_shared(ctx, analyses, op);
+        }
+
+        let pred_rows = if !features.tables.is_empty() {
+            let estimator = analyses
+                .lce_estimator()
+                .cloned()
+                .or_else(|| lce_global_state().estimator());
+            if let Some(estimator) = estimator {
+                let query = SubplanQuery {
+                    query_name: None,
+                    tables: features.tables,
+                    predicates: features.predicates,
+                    joins: features.joins,
+                };
+                estimator.estimate_one(&query).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(pred_rows) = pred_rows {
+            LCE_HITS.fetch_add(1, Ordering::Relaxed);
+            let clamped_rows = pred_rows.max(1.0);
+            let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
+            return Ok(Arc::new(CardinalityProfile::unknown_for_columns(
+                clamped_rows,
+                output_columns,
+            )));
+        }
+
+        LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        // Fallback to V1 analytical estimates.
+        CardinalityEstimationV1::get_shared(ctx, analyses, op)
+    }
+}
+
+impl Analysis for LceCardinalityEstimation {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn clear(&self) {
+        self.clear_cache();
+    }
+}
+
+impl Analyzable for LceCardinalityEstimation {
+    type Value = CardinalityProfile;
+
+    fn get(
+        ctx: &QueryContext,
+        analyses: &mut AnalysisContext,
+        op: Operator,
+    ) -> AnalysisResult<Self::Value> {
+        Ok(Self::get_shared(ctx, analyses, op)?.as_ref().clone())
+    }
+}
+
+impl LceCardinalityEstimation {
+    pub(crate) fn get_shared(
+        ctx: &QueryContext,
+        analyses: &mut AnalysisContext,
+        op: Operator,
+    ) -> AnalysisResult<Arc<CardinalityProfile>> {
+        let analysis = analyses.registry_entry::<Self>();
+        typed_analysis::<Self>(&analysis)?.get_cached(ctx, analyses, op)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColumnData, DataType, MemoryCatalog, Scan, Selection, TableRef};
+
+    #[test]
+    fn test_extract_in_list_and_unary_predicates() {
+        let mut ctx = QueryContext::new();
+        let col_data =
+            ColumnData::with_qualifier("genre".to_string(), DataType::Utf8, "t".to_string());
+        let col = col_data.add(&mut ctx);
+
+        let col_ref = ExprData::ColumnRef(col).add(&mut ctx);
+        let lit1 = ExprData::Literal(ScalarValue::Utf8("action".to_string())).add(&mut ctx);
+        let lit2 = ExprData::Literal(ScalarValue::Utf8("thriller".to_string())).add(&mut ctx);
+
+        let eq1 = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: col_ref,
+            right: lit1,
+        }
+        .add(&mut ctx);
+        let eq2 = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: col_ref,
+            right: lit2,
+        }
+        .add(&mut ctx);
+
+        let or_in = ExprData::Nary {
+            op: NaryOp::Or,
+            exprs: vec![eq1, eq2],
+        }
+        .add(&mut ctx);
+
+        let aliases = AliasResolution::default();
+        let mut features = LceFeatures::default();
+        LceFeatureExtractor::extract_predicates_from_expr(
+            or_in,
+            &ctx,
+            &aliases,
+            None,
+            &mut features,
+        );
+        assert_eq!(features.predicates.len(), 1);
+        assert_eq!(features.predicates[0].operator, "in");
+        assert_eq!(features.predicates[0].column, "t.genre");
+
+        let is_not_null = ExprData::Unary {
+            op: UnaryOp::IsNotNull,
+            expr: col_ref,
+        }
+        .add(&mut ctx);
+        let mut unary_feats = LceFeatures::default();
+        LceFeatureExtractor::extract_predicates_from_expr(
+            is_not_null,
+            &ctx,
+            &aliases,
+            None,
+            &mut unary_feats,
+        );
+        assert_eq!(unary_feats.predicates.len(), 1);
+        assert_eq!(unary_feats.predicates[0].operator, "is_not_null");
+    }
+
+    #[test]
+    fn test_mscn_cardinality_estimation_fallback_and_cache() {
+        let mut ctx = QueryContext::new();
+        let col = ColumnData::with_qualifier("id".to_string(), DataType::Int64, "t".to_string())
+            .add(&mut ctx);
+        let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("title"),
+            columns: vec![col],
+        })
+        .add(&mut ctx);
+        let pred = ExprData::Binary {
+            op: BinaryOp::Gt,
+            left: ExprData::ColumnRef(col).add(&mut ctx),
+            right: ExprData::Literal(ScalarValue::Int64(10)).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: pred,
+            input: scan,
+        })
+        .add(&mut ctx);
+
+        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        crate::Catalog::create_table(catalog.as_ref(), TableRef::bare("title"), schema, None)
+            .unwrap();
+        let mut analyses = AnalysisContext::new(catalog);
+
+        // With no estimator installed (or cleared), LceCardinalityEstimation falls back to V1.
+        let est = CardinalityEstimator::new_cold_start_from_schema(
+            &["title".to_string()],
+            std::collections::HashMap::new(),
+            &[],
+            BitmapType::None,
+            Some(16),
+            Some(1),
+        );
+        let state = lce_global_state();
+        state.set_estimator(Some(est));
+        assert!(is_lce_active());
+
+        let feats = LceFeatureExtractor::extract(sel, &ctx);
+        assert_eq!(feats.tables, vec!["title".to_string()]);
+        assert_eq!(feats.predicates.len(), 1);
+
+        // Cold-start estimator marks unseen tables -> falls back cleanly to V1 without error.
+        let prof1 = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, sel).unwrap();
+        let prof2 = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, sel).unwrap();
+        assert!(Arc::ptr_eq(&prof1, &prof2));
+
+        // Clean up global state for other tests.
+        state.set_estimator(None);
+        assert!(!is_lce_active());
+    }
+
+    #[test]
+    fn test_extract_resolves_custom_aliases_and_self_joins() {
+        use crate::{Join, JoinType, Rename};
+
+        // Case A: Join(Rename("u", Selection(u.age > 30, Scan("users"))), Rename("o", Scan("orders")))
+        let mut ctx = QueryContext::new();
+        let u_pk_raw =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx);
+        let u_age_raw =
+            ColumnData::with_qualifier("age".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx);
+        let users_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![u_pk_raw, u_age_raw],
+        })
+        .add(&mut ctx);
+        let u_pk =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "u".to_string())
+                .add(&mut ctx);
+        let u_age = ColumnData::with_qualifier("age".to_string(), DataType::Int64, "u".to_string())
+            .add(&mut ctx);
+        let users_renamed = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "u".to_string(),
+            defs: vec![(u_pk, u_pk_raw), (u_age, u_age_raw)],
+            input: users_scan,
+        })
+        .add(&mut ctx);
+        let age_pred = ExprData::Binary {
+            op: BinaryOp::Gt,
+            left: ExprData::ColumnRef(u_age).add(&mut ctx),
+            right: ExprData::Literal(ScalarValue::Int64(30)).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let users_sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: age_pred,
+            input: users_renamed,
+        })
+        .add(&mut ctx);
+
+        let o_buyer_raw = ColumnData::with_qualifier(
+            "buyer_id".to_string(),
+            DataType::Int64,
+            "orders".to_string(),
+        )
+        .add(&mut ctx);
+        let orders_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("orders"),
+            columns: vec![o_buyer_raw],
+        })
+        .add(&mut ctx);
+        let o_buyer =
+            ColumnData::with_qualifier("buyer_id".to_string(), DataType::Int64, "o".to_string())
+                .add(&mut ctx);
+        let orders_renamed = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "o".to_string(),
+            defs: vec![(o_buyer, o_buyer_raw)],
+            input: orders_scan,
+        })
+        .add(&mut ctx);
+
+        let join_on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(u_pk).add(&mut ctx),
+            right: ExprData::ColumnRef(o_buyer).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let join_op = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on: join_on,
+            outer: users_sel,
+            inner: orders_renamed,
+        })
+        .add(&mut ctx);
+
+        let feats = LceFeatureExtractor::extract(join_op, &ctx);
+        assert_eq!(feats.tables, vec!["orders", "users"]);
+        assert_eq!(feats.joins, vec!["orders.buyer_id = users.user_pk"]);
+        assert_eq!(feats.predicates.len(), 1);
+        assert_eq!(feats.predicates[0].column, "users.age");
+
+        // Case B: Self-join with custom aliases u1 / u2
+        let mut ctx2 = QueryContext::new();
+        let pk1_raw =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let age1_raw =
+            ColumnData::with_qualifier("age".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let scan1 = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![pk1_raw, age1_raw],
+        })
+        .add(&mut ctx2);
+        let p1 = ExprData::Binary {
+            op: BinaryOp::Gt,
+            left: ExprData::ColumnRef(age1_raw).add(&mut ctx2),
+            right: ExprData::Literal(ScalarValue::Int64(30)).add(&mut ctx2),
+        }
+        .add(&mut ctx2);
+        let sel1 = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: p1,
+            input: scan1,
+        })
+        .add(&mut ctx2);
+        let pk1 =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "u1".to_string())
+                .add(&mut ctx2);
+        let age1 = ColumnData::with_qualifier("age".to_string(), DataType::Int64, "u1".to_string())
+            .add(&mut ctx2);
+        let ren1 = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "u1".to_string(),
+            defs: vec![(pk1, pk1_raw), (age1, age1_raw)],
+            input: sel1,
+        })
+        .add(&mut ctx2);
+
+        let mgr2_raw =
+            ColumnData::with_qualifier("mgr_id".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let age2_raw =
+            ColumnData::with_qualifier("age".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let scan2 = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![mgr2_raw, age2_raw],
+        })
+        .add(&mut ctx2);
+        let p2 = ExprData::Binary {
+            op: BinaryOp::Lt,
+            left: ExprData::ColumnRef(age2_raw).add(&mut ctx2),
+            right: ExprData::Literal(ScalarValue::Int64(50)).add(&mut ctx2),
+        }
+        .add(&mut ctx2);
+        let sel2 = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: p2,
+            input: scan2,
+        })
+        .add(&mut ctx2);
+        let mgr2 =
+            ColumnData::with_qualifier("mgr_id".to_string(), DataType::Int64, "u2".to_string())
+                .add(&mut ctx2);
+        let age2 = ColumnData::with_qualifier("age".to_string(), DataType::Int64, "u2".to_string())
+            .add(&mut ctx2);
+        let ren2 = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "u2".to_string(),
+            defs: vec![(mgr2, mgr2_raw), (age2, age2_raw)],
+            input: sel2,
+        })
+        .add(&mut ctx2);
+
+        let self_on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(pk1).add(&mut ctx2),
+            right: ExprData::ColumnRef(mgr2).add(&mut ctx2),
+        }
+        .add(&mut ctx2);
+        let self_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on: self_on,
+            outer: ren1,
+            inner: ren2,
+        })
+        .add(&mut ctx2);
+
+        let self_feats = LceFeatureExtractor::extract(self_join, &ctx2);
+        assert_eq!(self_feats.tables, vec!["users", "users_2"]);
+        assert_eq!(self_feats.joins, vec!["users.user_pk = users_2.mgr_id"]);
+        let mut pred_cols: Vec<&str> = self_feats
+            .predicates
+            .iter()
+            .map(|p| p.column.as_str())
+            .collect();
+        pred_cols.sort();
+        assert_eq!(pred_cols, vec!["users.age", "users_2.age"]);
+    }
+
+    #[test]
+    fn test_extract_catalog_key_constraints() {
+        use crate::{
+            BoundedVec, Catalog, ForeignKey, TableConstraints, TableStatistics, UniqueKey,
+        };
+
+        let catalog = MemoryCatalog::new("default", "public");
+        let users_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "user_pk",
+            DataType::Int64,
+            false,
+        )]));
+        let orders_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "buyer_id",
+            DataType::Int64,
+            false,
+        )]));
+        catalog
+            .create_table(TableRef::bare("users"), users_schema, None)
+            .unwrap();
+        catalog
+            .create_table(TableRef::bare("orders"), orders_schema, None)
+            .unwrap();
+        catalog
+            .set_table_statistics(
+                TableRef::bare("users"),
+                TableStatistics {
+                    row_count: Some(100),
+                    size_bytes: None,
+                    column_statistics: Default::default(),
+                    constraints: TableConstraints {
+                        unique_keys: BoundedVec::try_new(vec![
+                            UniqueKey::try_new(vec!["user_pk".to_string()]).unwrap(),
+                        ])
+                        .unwrap(),
+                        foreign_keys: BoundedVec::default(),
+                    },
+                },
+            )
+            .unwrap();
+        catalog
+            .set_table_statistics(
+                TableRef::bare("orders"),
+                TableStatistics {
+                    row_count: Some(500),
+                    size_bytes: None,
+                    column_statistics: Default::default(),
+                    constraints: TableConstraints {
+                        unique_keys: BoundedVec::default(),
+                        foreign_keys: BoundedVec::try_new(vec![
+                            ForeignKey::try_new(
+                                vec!["buyer_id".to_string()],
+                                TableRef::bare("users"),
+                                vec!["user_pk".to_string()],
+                            )
+                            .unwrap(),
+                        ])
+                        .unwrap(),
+                    },
+                },
+            )
+            .unwrap();
+
+        let (pks, fks) =
+            extract_catalog_key_constraints(&catalog, &["users".to_string(), "orders".to_string()]);
+        assert_eq!(pks, vec![("users".to_string(), "user_pk".to_string())]);
+        assert_eq!(
+            fks,
+            vec![(
+                "orders".to_string(),
+                "buyer_id".to_string(),
+                "users".to_string(),
+                "user_pk".to_string(),
+            )]
+        );
+    }
+
+    #[test]
+    fn test_extract_unaliased_self_join_and_derived_table_rename() {
+        use crate::{Join, JoinType, Rename};
+
+        // Case 1: Unaliased self-join resolves distinct instances via scan.columns.
+        let mut ctx = QueryContext::new();
+        let c1 =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx);
+        let c2 =
+            ColumnData::with_qualifier("mgr_id".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx);
+        let scan1 = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![c1],
+        })
+        .add(&mut ctx);
+        let scan2 = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![c2],
+        })
+        .add(&mut ctx);
+        let on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(c1).add(&mut ctx),
+            right: ExprData::ColumnRef(c2).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on,
+            outer: scan1,
+            inner: scan2,
+        })
+        .add(&mut ctx);
+
+        let feats = LceFeatureExtractor::extract(join, &ctx);
+        assert_eq!(feats.tables, vec!["users", "users_2"]);
+        assert_eq!(feats.joins, vec!["users.user_pk = users_2.mgr_id"]);
+
+        // Case 2: Derived-table Rename("sub", Join(Rename("u", Scan("users")), Rename("o", Scan("orders"))))
+        // with Selection(sub.age > 30) above Rename resolves sub.age -> users.age.
+        let mut ctx2 = QueryContext::new();
+        let u_pk_raw =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let u_age_raw =
+            ColumnData::with_qualifier("age".to_string(), DataType::Int64, "users".to_string())
+                .add(&mut ctx2);
+        let u_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("users"),
+            columns: vec![u_pk_raw, u_age_raw],
+        })
+        .add(&mut ctx2);
+        let u_pk =
+            ColumnData::with_qualifier("user_pk".to_string(), DataType::Int64, "u".to_string())
+                .add(&mut ctx2);
+        let u_age = ColumnData::with_qualifier("age".to_string(), DataType::Int64, "u".to_string())
+            .add(&mut ctx2);
+        let u_ren = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "u".to_string(),
+            defs: vec![(u_pk, u_pk_raw), (u_age, u_age_raw)],
+            input: u_scan,
+        })
+        .add(&mut ctx2);
+
+        let o_buyer_raw = ColumnData::with_qualifier(
+            "buyer_id".to_string(),
+            DataType::Int64,
+            "orders".to_string(),
+        )
+        .add(&mut ctx2);
+        let o_scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("orders"),
+            columns: vec![o_buyer_raw],
+        })
+        .add(&mut ctx2);
+        let o_buyer =
+            ColumnData::with_qualifier("buyer_id".to_string(), DataType::Int64, "o".to_string())
+                .add(&mut ctx2);
+        let o_ren = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "o".to_string(),
+            defs: vec![(o_buyer, o_buyer_raw)],
+            input: o_scan,
+        })
+        .add(&mut ctx2);
+
+        let j_on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(u_pk).add(&mut ctx2),
+            right: ExprData::ColumnRef(o_buyer).add(&mut ctx2),
+        }
+        .add(&mut ctx2);
+        let inner_join = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on: j_on,
+            outer: u_ren,
+            inner: o_ren,
+        })
+        .add(&mut ctx2);
+
+        let sub_age =
+            ColumnData::with_qualifier("age".to_string(), DataType::Int64, "sub".to_string())
+                .add(&mut ctx2);
+        let derived_ren = OperatorData::Rename(Rename {
+            execution: crate::Execution::Logical,
+            alias: "sub".to_string(),
+            defs: vec![(sub_age, u_age)],
+            input: inner_join,
+        })
+        .add(&mut ctx2);
+        let pred = ExprData::Binary {
+            op: BinaryOp::Gt,
+            left: ExprData::ColumnRef(sub_age).add(&mut ctx2),
+            right: ExprData::Literal(ScalarValue::Int64(30)).add(&mut ctx2),
+        }
+        .add(&mut ctx2);
+        let top_sel = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: pred,
+            input: derived_ren,
+        })
+        .add(&mut ctx2);
+
+        let derived_feats = LceFeatureExtractor::extract(top_sel, &ctx2);
+        assert_eq!(derived_feats.tables, vec!["orders", "users"]);
+        assert_eq!(derived_feats.joins, vec!["orders.buyer_id = users.user_pk"]);
+        assert_eq!(derived_feats.predicates.len(), 1);
+        assert_eq!(derived_feats.predicates[0].column, "users.age");
+    }
+
+    #[test]
+    fn test_extract_marks_wrappers_above_agg_limit_and_non_inner_joins_unsupported() {
+        use crate::{Aggregation, Join, JoinType, Limit, Output, Projection, Sort};
+
+        let mut ctx = QueryContext::new();
+        let a_id = ColumnData::with_qualifier("id".to_string(), DataType::Int64, "a".to_string())
+            .add(&mut ctx);
+        let b_id = ColumnData::with_qualifier("id".to_string(), DataType::Int64, "b".to_string())
+            .add(&mut ctx);
+        let scan_a = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("a"),
+            columns: vec![a_id],
+        })
+        .add(&mut ctx);
+        let scan_b = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("b"),
+            columns: vec![b_id],
+        })
+        .add(&mut ctx);
+
+        // Non-inner joins must be flagged unsupported.
+        for jt in [JoinType::LeftOuter, JoinType::LeftSemi, JoinType::LeftAnti] {
+            let on = ExprData::Binary {
+                op: BinaryOp::Eq,
+                left: ExprData::ColumnRef(a_id).add(&mut ctx),
+                right: ExprData::ColumnRef(b_id).add(&mut ctx),
+            }
+            .add(&mut ctx);
+            let join = OperatorData::Join(Join {
+                execution: crate::Execution::Logical,
+                join_type: jt.clone(),
+                on,
+                outer: scan_a,
+                inner: scan_b,
+            })
+            .add(&mut ctx);
+            let feats = LceFeatureExtractor::extract(join, &ctx);
+            assert!(
+                feats.unsupported,
+                "expected {jt:?} join to be marked unsupported"
+            );
+        }
+
+        // Output / Projection / Sort above Aggregation or Limit must be flagged unsupported.
+        let agg = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![],
+            aggregates: vec![],
+            input: scan_a,
+        })
+        .add(&mut ctx);
+        let out_agg = OperatorData::Output(Output {
+            execution: crate::Execution::Logical,
+            input: agg,
+        })
+        .add(&mut ctx);
+        assert!(LceFeatureExtractor::extract(out_agg, &ctx).unsupported);
+
+        let lim = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
+            offset: 0,
+            fetch: Some(10),
+            input: scan_a,
+        })
+        .add(&mut ctx);
+        let proj_lim = OperatorData::Projection(Projection {
+            execution: crate::Execution::Logical,
+            columns: vec![a_id],
+            input: lim,
+        })
+        .add(&mut ctx);
+        let sort_lim = OperatorData::Sort(Sort {
+            execution: crate::Execution::Logical,
+            keys: vec![],
+            input: proj_lim,
+        })
+        .add(&mut ctx);
+        assert!(LceFeatureExtractor::extract(sort_lim, &ctx).unsupported);
+
+        // Context-local estimator activates LCE without touching global state, and
+        // still falls through to V1 for wrapped Limit.
+        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        crate::Catalog::create_table(catalog.as_ref(), TableRef::bare("a"), schema, None).unwrap();
+        let est = Arc::new(CardinalityEstimator::new_cold_start_from_schema(
+            &["a".to_string()],
+            std::collections::HashMap::new(),
+            &[],
+            BitmapType::None,
+            Some(16),
+            Some(1),
+        ));
+        let mut analyses = AnalysisContext::new(catalog).with_lce_estimator(Some(est));
+        assert!(is_lce_active_for(&analyses));
+        let v1_prof = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, sort_lim).unwrap();
+        let lce_prof = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, sort_lim).unwrap();
+        assert_eq!(lce_prof.rows.value, v1_prof.rows.value);
+    }
+}

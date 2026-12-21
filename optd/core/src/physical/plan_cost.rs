@@ -91,6 +91,20 @@ struct Visit {
     estimate: Option<NodeEstimate>,
 }
 
+fn estimate_profile(
+    query: &crate::QueryContext,
+    analyses: &mut AnalysisContext,
+    op: Operator,
+) -> Result<Arc<CardinalityProfile>, crate::analysis::AnalysisError> {
+    #[cfg(feature = "lce")]
+    if crate::lce::is_lce_active_for(analyses)
+        && let Ok(profile) = crate::lce::LceCardinalityEstimation::get_shared(query, analyses, op)
+    {
+        return Ok(profile);
+    }
+    CardinalityEstimationV1::get_shared(query, analyses, op)
+}
+
 impl Traversal {
     fn visit(
         &mut self,
@@ -111,10 +125,7 @@ impl Traversal {
             {
                 return Err(CostError::ConflictingContext(op));
             }
-            return Ok((
-                estimate,
-                CardinalityEstimationV1::get_shared(query, &mut self.analyses, op)?,
-            ));
+            return Ok((estimate, estimate_profile(query, &mut self.analyses, op)?));
         }
         self.visits.insert(
             op,
@@ -161,7 +172,7 @@ impl Traversal {
             .iter()
             .map(|(estimate, profile)| estimate.as_input(profile))
             .collect();
-        let output = CardinalityEstimationV1::get_shared(query, &mut self.analyses, op)?;
+        let output = estimate_profile(query, &mut self.analyses, op)?;
         let estimate = model.estimate(operator, &inputs, &output, &context)?;
         self.visits.get_mut(&op).unwrap().estimate = Some(estimate);
         Ok((estimate, output))
