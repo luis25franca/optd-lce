@@ -38,6 +38,11 @@ default = ["lce"]
 lce = ["optd-core/lce", "dep:lce", "dep:rand"]
 duckdb = ["dep:duckdb"]
 
+[[bin]]
+name = "lce-benchmark"
+path = "src/bin/lce-benchmark.rs"
+required-features = ["lce"]
+
 [[test]]
 name = "slt"
 harness = false

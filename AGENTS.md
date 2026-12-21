@@ -18,6 +18,7 @@ Keep this file short. Read only the guides relevant to your change.
 - [Workspace and commands](docs/development.md)
 - [Optimizer framework and passes](docs/optimizer.md) and [analyses](docs/analysis_framework.md)
 - [Join ordering](docs/join_ordering_design.md) and [query hypergraphs](docs/query_hypergraph.md)
+- [Learned cardinality estimation](docs/learned_cardinality_estimation.md)
 - [Substrait conversion](docs/substrait_integration.md)
 - [Holistic unnesting](docs/holistic_unnesting.md) and [direct execution](docs/unnesting_before_direct_physical_execution.md)
 - [SQLLogicTest failures](docs/debugging-slt.md). Read linked investigations only for matching symptoms.

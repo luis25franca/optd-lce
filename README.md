@@ -3,6 +3,8 @@
 `optd` is a Rust workspace for relational query plans and query optimizer experiments. The
 DataFusion connector runs SQL tests against pinned TPC-H and Join Order Benchmark (JOB) data.
 
+This workspace extends `optd` with learned cardinality estimation (MSCN and JGMP), supporting offline and online training as well as optimizer inference; see [docs/learned_cardinality_estimation.md](docs/learned_cardinality_estimation.md) for architecture and benchmark details. A pre-processed Join Order Benchmark (JOB) dataset is available [here](https://drive.google.com/drive/folders/1QEOjU18soaP39mtps33BU6jhFmTXV5FN?usp=sharing).
+
 ## Run local tests
 
 Install [rustup](https://rustup.rs/), a native build toolchain, Git, Bash, curl, `just`, and

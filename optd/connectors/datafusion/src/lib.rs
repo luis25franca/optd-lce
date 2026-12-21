@@ -2,6 +2,8 @@ pub mod cardinality_regression;
 pub mod config;
 pub mod explain_udfs;
 pub mod from_df_logical;
+#[cfg(feature = "lce")]
+pub mod lce_benchmark;
 pub mod observed_execution;
 pub mod persistent_catalog;
 pub mod profiling;
