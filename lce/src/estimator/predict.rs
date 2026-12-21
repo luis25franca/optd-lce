@@ -15,6 +15,7 @@ pub(super) fn fallback_unseen_enabled() -> bool {
 
 use crate::featurizer::Featurizer;
 use crate::flow_loss::FlowCostModel;
+use crate::jgmp_featurizer::JgmpFeaturizer;
 use crate::model::{AnyModel, ModelConfig, ModelType};
 
 use super::CardinalityEstimator;
@@ -126,6 +127,80 @@ impl CardinalityEstimator {
     ) -> Result<Vec<f64>, Box<dyn std::error::Error>> {
         if queries.is_empty() {
             return Ok(vec![]);
+        }
+
+        if let Some(ref jgmp_feat) = self.jgmp_featurizer {
+            let start_total = std::time::Instant::now();
+            let start_feat = std::time::Instant::now();
+            let mut comp_graphs: Vec<crate::jgmp_featurizer::JgmpGraph> =
+                Vec::with_capacity(queries.len());
+            let mut comp_ranges: Vec<(usize, usize)> = Vec::with_capacity(queries.len());
+            let split_components = matches!(self.model_cfg.model_type, ModelType::Jgmp);
+            for q in queries {
+                let g = jgmp_feat.featurize_subplan(&q.tables, &q.predicates, &q.joins, 0.0);
+                let start_idx = comp_graphs.len();
+                if split_components {
+                    comp_graphs.extend(g.into_connected_components());
+                } else {
+                    comp_graphs.push(g);
+                }
+                comp_ranges.push((start_idx, comp_graphs.len()));
+            }
+            let feat_elapsed = start_feat.elapsed();
+
+            let start_infer = std::time::Instant::now();
+            let graph_refs: Vec<&crate::jgmp_featurizer::JgmpGraph> = comp_graphs.iter().collect();
+            let num_joins = self
+                .model_cfg
+                .jgmp_cfg
+                .as_ref()
+                .map(|c| c.num_joins)
+                .unwrap_or_else(|| jgmp_feat.num_joins());
+            let batch = crate::jgmp_featurizer::JgmpBatch::from_graphs(
+                &graph_refs,
+                num_joins,
+                self.model.device(),
+            )?;
+            let raw: Vec<f32> = self
+                .model
+                .forward_jgmp(&batch)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let infer_elapsed = start_infer.elapsed();
+            let total_elapsed = start_total.elapsed();
+
+            if is_lce_verbose() {
+                let model_name = match self.model_cfg.model_type {
+                    ModelType::Jgmp => "JGMP",
+                    _ => "Graph",
+                };
+                println!(
+                    "[Native {}] Batch size {}: Featurization = {:.3}ms | Inference = {:.3}ms | Total = {:.3}ms",
+                    model_name,
+                    queries.len(),
+                    feat_elapsed.as_secs_f64() * 1000.0,
+                    infer_elapsed.as_secs_f64() * 1000.0,
+                    total_elapsed.as_secs_f64() * 1000.0,
+                );
+            }
+
+            return Ok(comp_ranges
+                .into_iter()
+                .map(|(start, end)| {
+                    raw[start..end]
+                        .iter()
+                        .map(|&v| {
+                            let log_c = if v.is_finite() {
+                                (v as f64).clamp(0.0, 30.0)
+                            } else {
+                                0.0
+                            };
+                            log_c.exp().max(1.0)
+                        })
+                        .product::<f64>()
+                        .max(1.0)
+                })
+                .collect());
         }
 
         let start_total = std::time::Instant::now();
@@ -264,6 +339,10 @@ impl CardinalityEstimator {
             return Ok(vec![]);
         }
 
+        if self.jgmp_featurizer.is_some() {
+            return self.estimate(queries);
+        }
+
         let warmed_up_sizes = [4096, 1024, 512, 128, 16, 1];
         let mut target_size = queries.len();
 
@@ -299,10 +378,45 @@ impl CardinalityEstimator {
     pub fn model_config(&self) -> &ModelConfig {
         &self.model_cfg
     }
+    pub fn jgmp_featurizer(&self) -> Option<&JgmpFeaturizer> {
+        self.jgmp_featurizer.as_ref()
+    }
 
     /// Set Robust-MSCN query feature masking probability (`query_mask_p`).
     pub fn set_query_mask_p(&mut self, p: f64) {
         self.model_cfg.query_mask_p = p.clamp(0.0, 0.99);
+    }
+
+    /// Install exact base-table row counts on the JGMP featurizer and invalidate caches.
+    pub fn set_jgmp_table_row_counts(&mut self, counts: std::collections::HashMap<String, f64>) {
+        if let Some(ref mut jgmp) = self.jgmp_featurizer {
+            jgmp.table_row_counts = counts;
+            jgmp.clear_node_cache();
+        }
+        self.clear_cache();
+    }
+
+    /// Register dynamic primary-key and foreign-key constraints on the JGMP featurizer,
+    /// re-expanding known joins for FK-FK canonicalization and invalidating caches.
+    pub fn set_jgmp_constraints(
+        &mut self,
+        primary_keys: &[(String, String)],
+        foreign_keys: &[(String, String, String, String)],
+    ) {
+        if let Some(ref mut jgmp) = self.jgmp_featurizer {
+            for (table, col) in primary_keys {
+                jgmp.register_primary_key(table, col);
+            }
+            for (fk_table, fk_col, pk_table, pk_col) in foreign_keys {
+                jgmp.register_foreign_key(fk_table, fk_col, pk_table, pk_col);
+            }
+            let existing_joins = jgmp.id_to_join.clone();
+            for j in &existing_joins {
+                jgmp.register_join_with_fk_expansion(j);
+            }
+            jgmp.clear_node_cache();
+        }
+        self.clear_cache();
     }
 
     /// Set the in-memory sample context (used for dynamic sample bitmap calculation).
@@ -310,13 +424,35 @@ impl CardinalityEstimator {
         &mut self,
         ctx: std::sync::Arc<crate::sample_evaluator::SampleContext>,
     ) {
-        self.featurizer.sample_context = Some(ctx);
+        self.featurizer.sample_context = Some(ctx.clone());
+        if let Some(ref mut jgmp) = self.jgmp_featurizer {
+            jgmp.sample_ctx = Some(ctx);
+            jgmp.clear_node_cache();
+        }
         self.clear_cache();
     }
 
-    /// Get the in-memory sample context if available.
+    /// Attach or clear an optional live PostgreSQL single-table estimator for JGMP/Hybrid node
+    /// `log_cardinality` features (`use_pg_estimates` is false unless explicitly enabled).
+    pub fn set_jgmp_pg_estimator(
+        &mut self,
+        estimator: Option<crate::jgmp_featurizer::PgSingleTableEstimator>,
+    ) {
+        if let Some(ref mut jgmp) = self.jgmp_featurizer {
+            jgmp.use_pg_estimates = estimator.is_some();
+            jgmp.pg_single_table_estimator = estimator;
+            jgmp.clear_node_cache();
+        }
+        self.clear_cache();
+    }
+
+    /// Get the in-memory sample context if available (checking both MSCN and JGMP featurizers).
     pub fn sample_context(&self) -> Option<std::sync::Arc<crate::sample_evaluator::SampleContext>> {
-        self.featurizer.sample_context.clone()
+        self.featurizer.sample_context.clone().or_else(|| {
+            self.jgmp_featurizer
+                .as_ref()
+                .and_then(|jgmp| jgmp.sample_ctx.clone())
+        })
     }
 
     /// Clear all cached sub-plan estimates.
@@ -413,6 +549,48 @@ impl CardinalityEstimator {
         let max_j = self.featurizer.max_joins;
 
         let actual = self.featurizer.unnormalize(sample.y as f64, None).max(1.0);
+
+        if let Some(ref jf) = self.jgmp_featurizer {
+            let vocab = SampleVocab::from_featurizer(&self.featurizer);
+            let (tables, joins) = vocab.decode_tables_and_joins(sample, &self.featurizer);
+
+            let graph = jf.featurize_subplan(&tables, &sample.predicates, &joins, 0.0);
+            let components = if matches!(self.model_cfg.model_type, ModelType::Jgmp) {
+                graph.into_connected_components()
+            } else {
+                vec![graph]
+            };
+            let comp_refs: Vec<&crate::jgmp_featurizer::JgmpGraph> = components.iter().collect();
+            let num_joins = self
+                .model_cfg
+                .jgmp_cfg
+                .as_ref()
+                .map(|c| c.num_joins)
+                .unwrap_or_else(|| jf.num_joins());
+
+            if let Ok(batch) = crate::jgmp_featurizer::JgmpBatch::from_graphs(
+                &comp_refs,
+                num_joins,
+                self.model.device(),
+            ) && let Ok(raw_tensor) = self.model.forward_jgmp(&batch)
+                && let Ok(raw_vec) = raw_tensor.flatten_all().and_then(|t| t.to_vec1::<f32>())
+                && !raw_vec.is_empty()
+            {
+                let pred = raw_vec
+                    .iter()
+                    .map(|&v| {
+                        let fv = v as f64;
+                        if fv.is_finite() {
+                            fv.clamp(0.0, 30.0).exp().max(1.0)
+                        } else {
+                            1.0
+                        }
+                    })
+                    .product::<f64>()
+                    .max(1.0);
+                return (pred, actual);
+            }
+        }
 
         let preds = self.model.forward_slice(
             1, &sample.t, max_t, t_dim, &sample.tm, &sample.p, max_p, p_dim, &sample.pm, &sample.j,

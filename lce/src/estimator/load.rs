@@ -3,12 +3,14 @@ use std::path::Path;
 
 use crate::featurizer::{Featurizer, FeaturizerConfig};
 use crate::flow_loss::FlowCostModel;
+use crate::jgmp_featurizer::JgmpFeaturizer;
 use crate::model::{AnyModel, ModelConfig, ModelType};
 
 use super::CardinalityEstimator;
 use super::config::{
     BitmapType, Checkpoint, EstimatorConfig, LossType, SubplanQuery, default_device,
     default_enable_cache, default_flow_mse_weight, default_flow_weight, default_loss_type,
+    default_selfsupervised_factor,
 };
 
 fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: BitmapType) {
@@ -28,11 +30,50 @@ fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: Bi
     }
 }
 
+fn load_cold_start_graph_state(
+    path: &Path,
+    bitmap_size: usize,
+) -> Result<(JgmpFeaturizer, Featurizer, ModelConfig), Box<dyn std::error::Error>> {
+    if path.exists() {
+        let content = std::fs::read_to_string(path)?;
+        let ckpt: Checkpoint = serde_json::from_str(&content)?;
+        let mut jf = ckpt
+            .jgmp_featurizer
+            .unwrap_or_else(|| JgmpFeaturizer::new(bitmap_size));
+        jf.bitmap_size = bitmap_size;
+        for (alias, table) in &ckpt.featurizer.aliases {
+            jf.register_alias(alias, table);
+        }
+        for table in &ckpt.featurizer.tables {
+            jf.register_table(table);
+        }
+        for j in &ckpt.featurizer.seen_joins {
+            jf.get_or_register_join(j);
+        }
+        jf.reload_samples();
+        let mut df = Featurizer::from_state(ckpt.featurizer, FeaturizerConfig::default());
+        df.init_feature_mapping();
+        df.seen_tabs.clear();
+        df.seen_joins.clear();
+        df.seen_preds.clear();
+        df.seen_like_preds.clear();
+        df.check_experience = true;
+        Ok((jf, df, ckpt.model_cfg))
+    } else {
+        let mut jf = JgmpFeaturizer::new(bitmap_size);
+        jf.reload_samples();
+        let mut df = Featurizer::new(FeaturizerConfig::default());
+        df.init_feature_mapping();
+        Ok((jf, df, ModelConfig::default()))
+    }
+}
+
 impl CardinalityEstimator {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn from_parts(
         model: AnyModel,
         featurizer: Featurizer,
+        jgmp_featurizer: Option<JgmpFeaturizer>,
         model_cfg: ModelConfig,
         loss_type: LossType,
         flow_cost_model: FlowCostModel,
@@ -45,6 +86,7 @@ impl CardinalityEstimator {
         Self {
             model,
             featurizer,
+            jgmp_featurizer,
             model_cfg,
             loss_type,
             flow_cost_model,
@@ -52,6 +94,7 @@ impl CardinalityEstimator {
             flow_weight,
             flow_mse_weight,
             flow_batch_size,
+            selfsupervised_factor: default_selfsupervised_factor(),
             trained_at,
             cache: std::sync::RwLock::new(HashMap::new()),
             enable_cache: default_enable_cache(),
@@ -62,12 +105,14 @@ impl CardinalityEstimator {
     pub(super) fn from_default_parts(
         model: AnyModel,
         featurizer: Featurizer,
+        jgmp_featurizer: Option<JgmpFeaturizer>,
         model_cfg: ModelConfig,
         trained_at: f64,
     ) -> Self {
         Self::from_parts(
             model,
             featurizer,
+            jgmp_featurizer,
             model_cfg,
             LossType::Mse,
             FlowCostModel::HashJoin,
@@ -88,6 +133,7 @@ impl CardinalityEstimator {
             featurizer_cfg: Some(self.featurizer.cfg.clone()),
             fallback_unseen: Some(self.fallback_unseen),
             check_experience: Some(self.featurizer.check_experience),
+            jgmp_featurizer: self.jgmp_featurizer.clone(),
             sample_context: self.sample_context().map(|arc| (*arc).clone()),
             weights,
             trained_at: self.trained_at,
@@ -144,8 +190,22 @@ impl CardinalityEstimator {
         let mut model = AnyModel::new(ckpt.model_cfg.clone(), device);
         model.load_state_dict(&ckpt.weights)?;
 
-        let mut estimator =
-            Self::from_default_parts(model, featurizer, ckpt.model_cfg, ckpt.trained_at);
+        let mut jgmp_featurizer = ckpt.jgmp_featurizer;
+        if let Some(ref mut jgmp_feat) = jgmp_featurizer {
+            if let Some(ref arc_ctx) = embedded_ctx {
+                jgmp_feat.sample_ctx = Some(std::sync::Arc::clone(arc_ctx));
+            } else {
+                jgmp_feat.reload_samples();
+            }
+        }
+
+        let mut estimator = Self::from_default_parts(
+            model,
+            featurizer,
+            jgmp_featurizer,
+            ckpt.model_cfg,
+            ckpt.trained_at,
+        );
         if let Some(arc_ctx) = embedded_ctx {
             estimator.set_sample_context(arc_ctx);
         }
@@ -158,7 +218,19 @@ impl CardinalityEstimator {
 
         // Warm up Candle CUDA kernels on GPU runs using a table present in the loaded model.
         if default_device().is_cuda()
-            && let Some(warmup_table) = estimator.featurizer.tables.iter().next().cloned()
+            && let Some(warmup_table) =
+                estimator
+                    .featurizer
+                    .tables
+                    .iter()
+                    .next()
+                    .cloned()
+                    .or_else(|| {
+                        estimator
+                            .jgmp_featurizer
+                            .as_ref()
+                            .and_then(|jf| jf.id_to_table.first().cloned())
+                    })
         {
             let dummy_query = SubplanQuery {
                 query_name: None,
@@ -227,6 +299,7 @@ impl CardinalityEstimator {
         Ok(Self::from_parts(
             model,
             featurizer,
+            None,
             model_cfg,
             loss_type,
             FlowCostModel::HashJoin,
@@ -246,6 +319,38 @@ impl CardinalityEstimator {
         num_layers: i64,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::load_cold_start_custom(path, bitmap_type, Some(hid_units), Some(num_layers))
+    }
+
+    /// Load featurizer structure and instantiate a fresh JGMP neural network (cold start).
+    pub fn load_cold_start_jgmp(
+        path: impl AsRef<Path>,
+        bitmap_size: usize,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let (jgmp_feat, dummy_feat, mut model_cfg) =
+            load_cold_start_graph_state(path.as_ref(), bitmap_size)?;
+
+        let num_tables = jgmp_feat.num_tables();
+        let num_joins = jgmp_feat.num_joins().max(256);
+        let jgmp_cfg = model_cfg
+            .jgmp_cfg
+            .unwrap_or_else(|| crate::jgmp_model::JgmpModelConfig {
+                num_tables,
+                num_joins,
+                bitmap_size,
+                ..Default::default()
+            });
+
+        let jgmp_model = crate::jgmp_model::JgmpModel::new(jgmp_cfg.clone(), default_device());
+        model_cfg.model_type = ModelType::Jgmp;
+        model_cfg.jgmp_cfg = Some(jgmp_cfg);
+
+        Ok(Self::from_default_parts(
+            AnyModel::Jgmp(jgmp_model),
+            dummy_feat,
+            Some(jgmp_feat),
+            model_cfg,
+            0.0,
+        ))
     }
 
     /// Instantiate a cold-start MSCN estimator directly from a prepared `Featurizer`.
@@ -277,6 +382,7 @@ impl CardinalityEstimator {
         Self::from_parts(
             model,
             featurizer,
+            None,
             model_cfg,
             loss_type,
             FlowCostModel::HashJoin,
@@ -348,6 +454,7 @@ impl CardinalityEstimator {
         Self::from_parts(
             model,
             featurizer,
+            None,
             model_cfg,
             loss_type,
             FlowCostModel::HashJoin,
@@ -355,6 +462,79 @@ impl CardinalityEstimator {
             default_flow_weight(),
             default_flow_mse_weight(),
             1,
+            0.0,
+        )
+    }
+
+    /// Instantiate a cold-start JGMP estimator directly from runtime table metadata
+    /// without requiring a pre-existing checkpoint file.
+    pub fn new_cold_start_jgmp_from_schema(
+        tables: &[String],
+        joins: &[String],
+        bitmap_size: usize,
+    ) -> Self {
+        Self::new_cold_start_jgmp_from_schema_with_constraints(tables, joins, bitmap_size, &[], &[])
+    }
+
+    /// Instantiate a cold-start JGMP estimator with explicit primary-key and foreign-key
+    /// constraints registered before join expansion.
+    pub fn new_cold_start_jgmp_from_schema_with_constraints(
+        tables: &[String],
+        joins: &[String],
+        bitmap_size: usize,
+        primary_keys: &[(String, String)],
+        foreign_keys: &[(String, String, String, String)],
+    ) -> Self {
+        let mut jgmp_feat = JgmpFeaturizer::new_empty(bitmap_size);
+        let mut dummy_feat = Featurizer::new_with_sample_context(FeaturizerConfig::default(), None);
+        for t in tables {
+            let norm = t.trim().to_lowercase();
+            if !norm.is_empty() {
+                jgmp_feat.register_table(&norm);
+                jgmp_feat.register_alias(&norm, &norm);
+                dummy_feat.tables.insert(norm.clone());
+                dummy_feat.aliases.entry(norm.clone()).or_insert(norm);
+            }
+        }
+        for (table, col) in primary_keys {
+            jgmp_feat.register_primary_key(table, col);
+        }
+        for (fk_table, fk_col, pk_table, pk_col) in foreign_keys {
+            jgmp_feat.register_foreign_key(fk_table, fk_col, pk_table, pk_col);
+        }
+        for j in joins {
+            jgmp_feat.register_join_with_fk_expansion(j);
+            dummy_feat.joins.insert(j.clone());
+        }
+        dummy_feat.min_val = 0.0;
+        dummy_feat.max_val = 20.0;
+        dummy_feat.init_feature_mapping();
+        dummy_feat.seen_tabs.clear();
+        dummy_feat.seen_joins.clear();
+        dummy_feat.seen_preds.clear();
+        dummy_feat.seen_like_preds.clear();
+        dummy_feat.check_experience = true;
+
+        let num_tables = jgmp_feat.num_tables().max(1);
+        let num_joins = jgmp_feat.num_joins().max(256);
+        let jgmp_cfg = crate::jgmp_model::JgmpModelConfig {
+            num_tables,
+            num_joins,
+            bitmap_size,
+            ..Default::default()
+        };
+        let jgmp_model = crate::jgmp_model::JgmpModel::new(jgmp_cfg.clone(), default_device());
+        let model_cfg = ModelConfig {
+            model_type: ModelType::Jgmp,
+            jgmp_cfg: Some(jgmp_cfg),
+            ..Default::default()
+        };
+
+        Self::from_default_parts(
+            AnyModel::Jgmp(jgmp_model),
+            dummy_feat,
+            Some(jgmp_feat),
+            model_cfg,
             0.0,
         )
     }
@@ -405,6 +585,22 @@ impl CardinalityEstimator {
         self.clear_cache();
         Ok(())
     }
+
+    #[doc(hidden)]
+    pub fn from_jgmp_for_test(
+        model: crate::jgmp_model::JgmpModel,
+        featurizer: Featurizer,
+        jgmp_featurizer: JgmpFeaturizer,
+        model_cfg: ModelConfig,
+    ) -> Self {
+        Self::from_default_parts(
+            AnyModel::Jgmp(model),
+            featurizer,
+            Some(jgmp_featurizer),
+            model_cfg,
+            0.0,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -445,7 +641,7 @@ mod tests {
 
         let model = AnyModel::new(model_cfg.clone(), default_device());
         let mut est =
-            CardinalityEstimator::from_default_parts(model, featurizer, model_cfg, 0.0);
+            CardinalityEstimator::from_default_parts(model, featurizer, None, model_cfg, 0.0);
         est.set_check_experience(false);
         est.set_fallback_unseen(false);
 

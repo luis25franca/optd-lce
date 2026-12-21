@@ -1,6 +1,6 @@
 //! # lce — Learned Cardinality Estimation
 //!
-//! Embed SetConv/MSCN or SetConvFlow cardinality estimators directly
+//! Embed SetConv/MSCN, SetConvFlow, or JGMP cardinality estimators directly
 //! in a Rust query optimizer.
 //! Neural network training and inference use `candle-core` / `candle-nn` (with
 //! optional CUDA support).
@@ -38,6 +38,9 @@ pub mod estimator;
 pub mod featurizer;
 pub mod flow_loss;
 pub mod interface;
+pub mod jgmp_featurizer;
+pub mod jgmp_model;
+pub mod jgmp_training;
 pub mod model;
 pub mod paths;
 pub mod qrep;
@@ -55,6 +58,8 @@ pub use estimator::{
 };
 pub use featurizer::{Predicate, PredicateValue};
 pub use flow_loss::{FlowCostModel, FlowGraph};
+pub use jgmp_featurizer::{JgmpBatch, JgmpFeaturizer, JgmpGraph};
+pub use jgmp_model::{JgmpModel, JgmpModelConfig};
 pub use model::{ModelConfig, ModelType, MscnModel, SetConv, XBatch};
 pub use replay_buffer::{QueryExperience, ReservoirReplayBuffer};
 

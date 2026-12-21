@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::featurizer::{FeaturizerConfig, FeaturizerState, Predicate};
 use crate::flow_loss::FlowCostModel;
+use crate::jgmp_featurizer::JgmpFeaturizer;
 use crate::model::{ModelConfig, ModelType};
 
 pub use crate::featurizer::{Predicate as EstimatorPredicate, PredicateValue as EstimatorValue};
@@ -69,8 +70,12 @@ pub struct EstimatorConfig {
     pub flow_mse_weight: f64,
     /// Query batch size when using Flow Loss (default 1).
     pub flow_batch_size: usize,
-    /// Model architecture type.
+    /// Model architecture type (MSCN or JGMP).
     pub model_type: ModelType,
+    /// JGMP sample bitmap dimension (default 64).
+    pub jgmp_bitmap_size: usize,
+    /// Weight for self-supervised monotonicity `loss_relation` on JGMP (default 1.0; override via `OPTD_JGMP_SELFSUPERVISED_FACTOR`).
+    pub selfsupervised_factor: f64,
     /// Optional catalog table names to pre-register in the featurizer vocabulary
     /// (schema-only; no test labels or predicates are leaked).
     pub extra_tables: Vec<String>,
@@ -103,6 +108,13 @@ pub(super) fn default_flow_mse_weight() -> f64 {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0.0)
+}
+
+pub(super) fn default_selfsupervised_factor() -> f64 {
+    std::env::var("OPTD_JGMP_SELFSUPERVISED_FACTOR")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1.0)
 }
 
 pub fn default_device() -> Device {
@@ -169,7 +181,17 @@ impl Default for EstimatorConfig {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1),
-            model_type: ModelType::Mscn,
+            model_type: std::env::var("OPTD_MODEL_TYPE")
+                .map(|v| match v.to_lowercase().as_str() {
+                    "jgmp" => ModelType::Jgmp,
+                    _ => ModelType::Mscn,
+                })
+                .unwrap_or(ModelType::Mscn),
+            jgmp_bitmap_size: std::env::var("OPTD_JGMP_BITMAP_SIZE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(crate::jgmp_featurizer::DEFAULT_BITMAP_SIZE),
+            selfsupervised_factor: default_selfsupervised_factor(),
             extra_tables: Vec::new(),
         }
     }
@@ -196,6 +218,8 @@ pub(super) struct Checkpoint {
     pub fallback_unseen: Option<bool>,
     #[serde(default)]
     pub check_experience: Option<bool>,
+    #[serde(default)]
+    pub jgmp_featurizer: Option<JgmpFeaturizer>,
     #[serde(default)]
     pub sample_context: Option<crate::sample_evaluator::SampleContext>,
     /// Model state dict.

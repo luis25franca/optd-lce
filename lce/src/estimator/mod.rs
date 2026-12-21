@@ -1,4 +1,4 @@
-//! Public API for MSCN cardinality estimation.
+//! Public API for MSCN and JGMP cardinality estimation.
 //!
 //! Neural network training and inference use `candle-core` / `candle-nn` with
 //! optional CUDA support.
@@ -54,6 +54,7 @@ use candle_core::Device;
 use crate::featurizer::Featurizer;
 use crate::flow_loss::FlowCostModel;
 use crate::interface::LearnedEstimator;
+use crate::jgmp_featurizer::JgmpFeaturizer;
 use crate::model::{AnyModel, ModelConfig};
 
 pub use config::{
@@ -62,12 +63,13 @@ pub use config::{
 };
 pub use train::{compute_mse_loss, compute_mse_loss_weighted};
 
-/// A trained MSCN cardinality estimator.
+/// A trained MSCN or JGMP cardinality estimator.
 /// Integrate into a query optimizer by calling [`estimate`](CardinalityEstimator::estimate)
 /// or [`estimate_one`](CardinalityEstimator::estimate_one).
 pub struct CardinalityEstimator {
     model: AnyModel,
     featurizer: Featurizer,
+    pub jgmp_featurizer: Option<JgmpFeaturizer>,
     model_cfg: ModelConfig,
     pub loss_type: LossType,
     pub flow_cost_model: FlowCostModel,
@@ -75,6 +77,7 @@ pub struct CardinalityEstimator {
     pub flow_weight: f64,
     pub flow_mse_weight: f64,
     pub flow_batch_size: usize,
+    pub selfsupervised_factor: f64,
     trained_at: f64,
     cache: std::sync::RwLock<HashMap<String, f64>>,
     pub enable_cache: bool,

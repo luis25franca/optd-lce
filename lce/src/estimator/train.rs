@@ -6,7 +6,7 @@ use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 
 use crate::featurizer::Featurizer;
 use crate::flow_loss::{FlowCostModel, candle_surrogate_loss, evaluate_flow_loss};
-use crate::model::{AnyModel, ModelConfig};
+use crate::model::{AnyModel, ModelConfig, ModelType};
 use crate::qrep::load_qdata;
 use crate::training::{
     extract_query_flow_samples, extract_query_flow_samples_random_split, extract_samples,
@@ -16,7 +16,8 @@ use crate::training::{
 
 use super::CardinalityEstimator;
 use super::config::{EstimatorConfig, EvalMetrics, LossType, SubplanQuery};
-use super::metrics::{buf_to_xbatch, collect_json_files, eval_metrics, unix_now};
+use super::metrics::{buf_to_xbatch, collect_json_files, eval_metrics, percentile, unix_now};
+use super::predict::SampleVocab;
 
 /// Computes MSE loss with optional per-sample weights.
 pub fn compute_mse_loss_weighted(
@@ -35,6 +36,54 @@ pub fn compute_mse_loss_weighted(
 /// Computes unweighted MSE loss.
 pub fn compute_mse_loss(preds: &Tensor, target: &Tensor) -> candle_core::Result<Tensor> {
     compute_mse_loss_weighted(preds, target, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_jgmp_mse_epoch(
+    model: &AnyModel,
+    opt: &mut AdamW,
+    graphs: &[crate::jgmp_featurizer::JgmpGraph],
+    featurizer: &crate::jgmp_featurizer::JgmpFeaturizer,
+    batch_size: usize,
+    loss_weight: f64,
+    num_joins: usize,
+    selfsupervised_factor: f64,
+    epoch: usize,
+    dev: &Device,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if graphs.is_empty() || loss_weight <= 0.0 {
+        return Ok(());
+    }
+    let mut indices: Vec<usize> = (0..graphs.len()).collect();
+    crate::training::shuffle(&mut indices);
+    for chunk in indices.chunks(batch_size.max(1)) {
+        let chunk_graphs: Vec<&crate::jgmp_featurizer::JgmpGraph> =
+            chunk.iter().map(|&i| &graphs[i]).collect();
+        if let Ok(batch) =
+            crate::jgmp_featurizer::JgmpBatch::from_graphs(&chunk_graphs, num_joins, dev)
+            && let Ok(preds) = model.forward_jgmp(&batch)
+            && let Ok(base_loss) = compute_mse_loss(&preds, &batch.target)
+        {
+            let weighted = if (loss_weight - 1.0).abs() > 1e-6 {
+                (base_loss * loss_weight)?
+            } else {
+                base_loss
+            };
+            let loss = crate::jgmp_training::add_relation_loss_if_enabled(
+                weighted,
+                model,
+                &chunk_graphs,
+                &preds,
+                Some(featurizer),
+                num_joins,
+                selfsupervised_factor,
+                epoch,
+                dev,
+            )?;
+            opt.backward_step(&loss)?;
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -236,6 +285,10 @@ fn run_flow_loss_epoch(
 impl CardinalityEstimator {
     /// Build and train a new estimator from JSON query-rep files.
     pub fn train(cfg: EstimatorConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        if cfg.model_type == ModelType::Jgmp {
+            return Self::train_jgmp(cfg);
+        }
+
         let verbose = cfg.log_every > 0 || crate::is_lce_verbose();
         let device_name = match cfg.device {
             Device::Cuda(_) => "CUDA",
@@ -787,6 +840,7 @@ impl CardinalityEstimator {
         let estimator = Self::from_parts(
             model,
             featurizer,
+            None,
             model_cfg,
             cfg.loss_type,
             cfg.flow_cost_model,
@@ -826,6 +880,30 @@ impl CardinalityEstimator {
         Ok(estimator)
     }
 
+    /// Train a JGMP (Join Graph Message Passing) model from JSON query-rep files.
+    pub fn train_jgmp(cfg: EstimatorConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        let train_files = collect_json_files(&cfg.train_dir);
+        let val_files = collect_json_files(&cfg.val_dir);
+        let res = crate::jgmp_training::train_jgmp(&cfg, &train_files, &val_files)?;
+
+        let dummy_feat = Featurizer::new(cfg.featurizer.clone());
+        let mut estimator = Self::from_parts(
+            res.model,
+            dummy_feat,
+            Some(res.jgmp_featurizer),
+            res.model_cfg,
+            cfg.loss_type,
+            cfg.flow_cost_model,
+            cfg.normalize_flow_loss,
+            cfg.flow_weight,
+            cfg.flow_mse_weight,
+            cfg.flow_batch_size,
+            unix_now(),
+        );
+        estimator.selfsupervised_factor = cfg.selfsupervised_factor;
+        Ok(estimator)
+    }
+
     /// Fine-tune the estimator's neural network weights on the query samples stored in a `ReservoirReplayBuffer`.
     pub fn fine_tune_from_replay(
         &mut self,
@@ -838,10 +916,241 @@ impl CardinalityEstimator {
         // Record all tables, joins, and predicates observed in the replay buffer so
         // `seen_tabs`, `seen_joins`, `seen_preds`, and `seen_like_preds` stay current
         // during cold-start / progressive online execution.
+        let mut fs_table_preds: std::collections::HashMap<
+            String,
+            Vec<Vec<crate::featurizer::Predicate>>,
+        > = std::collections::HashMap::new();
         for q in &replay_buffer.queries {
             for s in q.samples.iter().chain(q.flow_samples.iter()) {
                 self.featurizer
                     .record_experienced_subplan(&s.tables, &s.joins, &s.predicates);
+                if let Some(ref mut jf) = self.jgmp_featurizer {
+                    for t in &s.tables {
+                        jf.register_table(t);
+                    }
+                    for j in &s.joins {
+                        jf.register_join_with_fk_expansion(j);
+                    }
+                    if jf.selected_sample_indices.is_empty() && !s.predicates.is_empty() {
+                        for t in &s.tables {
+                            let local = jf.extract_local_predicates(&s.tables, t, &s.predicates);
+                            if !local.is_empty() {
+                                let real_table = jf.resolve_alias(t).to_string();
+                                fs_table_preds.entry(real_table).or_default().push(local);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !fs_table_preds.is_empty()
+            && let Some(ref mut jf) = self.jgmp_featurizer
+            && jf.selected_sample_indices.is_empty()
+        {
+            jf.fit_feature_selected_samples(&fs_table_preds);
+            println!(
+                "[JGMP-FS] Fitted {}-bit feature-selected bitmaps for {} table(s).",
+                jf.bitmap_size,
+                jf.selected_sample_indices.len()
+            );
+        }
+
+        if let Some(ref jf) = self.jgmp_featurizer {
+            let sample_refs: Vec<&crate::training::Sample> = replay_buffer.all_samples();
+            if sample_refs.is_empty() {
+                return Ok(EvalMetrics {
+                    val_loss: 0.0,
+                    q50: 1.0,
+                    q90: 1.0,
+                    q95: 1.0,
+                    q99: 1.0,
+                    qmax: 1.0,
+                    qmean: 1.0,
+                });
+            }
+
+            let vocab = SampleVocab::from_featurizer(&self.featurizer);
+            let featurize_jgmp = |s: &crate::training::Sample| {
+                let (tables, joins) = vocab.decode_tables_and_joins(s, &self.featurizer);
+                let actual = self.featurizer.unnormalize(s.y as f64, None).max(1.0);
+                let target_card = (actual.ln() as f32).max(0.0);
+                jf.featurize_subplan(&tables, &s.predicates, &joins, target_card)
+            };
+            let graphs: Vec<crate::jgmp_featurizer::JgmpGraph> =
+                sample_refs.iter().map(|s| featurize_jgmp(s)).collect();
+
+            let num_joins = self
+                .model_cfg
+                .jgmp_cfg
+                .as_ref()
+                .map(|c| c.num_joins)
+                .unwrap_or_else(|| jf.num_joins());
+
+            {
+                let model = &mut self.model;
+                let opt_params = ParamsAdamW {
+                    lr,
+                    ..Default::default()
+                };
+                let mut opt = AdamW::new(model.varmap().all_vars(), opt_params)?;
+
+                if self.loss_type == LossType::FlowLoss {
+                    let flow_queries: Vec<(
+                        Vec<crate::jgmp_featurizer::JgmpGraph>,
+                        &crate::flow_loss::FlowGraph,
+                    )> = replay_buffer
+                        .queries
+                        .iter()
+                        .filter_map(|q| {
+                            q.flow_graph.as_ref().and_then(|g| {
+                                if q.flow_samples.len() == g.nodes.len()
+                                    && !q.flow_samples.is_empty()
+                                {
+                                    let fg_graphs = q
+                                        .flow_samples
+                                        .iter()
+                                        .map(&featurize_jgmp)
+                                        .collect::<Vec<_>>();
+                                    Some((fg_graphs, g))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect();
+
+                    let non_flow_graphs: Vec<crate::jgmp_featurizer::JgmpGraph> =
+                        if self.flow_mse_weight > 0.0 || flow_queries.is_empty() {
+                            replay_buffer
+                                .queries
+                                .iter()
+                                .filter(|q| {
+                                    q.flow_graph.as_ref().is_none_or(|g| {
+                                        q.flow_samples.len() != g.nodes.len()
+                                            || q.flow_samples.is_empty()
+                                    })
+                                })
+                                .flat_map(|q| q.samples.iter().map(&featurize_jgmp))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    for epoch in 0..epochs {
+                        if !flow_queries.is_empty() {
+                            let mut q_indices: Vec<usize> = (0..flow_queries.len()).collect();
+                            crate::training::shuffle(&mut q_indices);
+                            for q_chunk in q_indices.chunks(self.flow_batch_size.max(1)) {
+                                let chunk_refs: Vec<(
+                                    &[crate::jgmp_featurizer::JgmpGraph],
+                                    &crate::flow_loss::FlowGraph,
+                                )> = q_chunk
+                                    .iter()
+                                    .map(|&qi| (flow_queries[qi].0.as_slice(), flow_queries[qi].1))
+                                    .collect();
+                                let _ = crate::jgmp_training::run_jgmp_flow_chunk_step(
+                                    model,
+                                    &mut opt,
+                                    &chunk_refs,
+                                    num_joins,
+                                    self.flow_cost_model,
+                                    self.normalize_flow_loss,
+                                    self.flow_weight,
+                                    self.flow_mse_weight,
+                                    &dev,
+                                )?;
+                            }
+                        }
+                        if !non_flow_graphs.is_empty() {
+                            let mse_w = if flow_queries.is_empty() {
+                                1.0
+                            } else {
+                                self.flow_mse_weight
+                            };
+                            run_jgmp_mse_epoch(
+                                model,
+                                &mut opt,
+                                &non_flow_graphs,
+                                jf,
+                                batch_size,
+                                mse_w,
+                                num_joins,
+                                self.selfsupervised_factor,
+                                epoch,
+                                &dev,
+                            )?;
+                        }
+                    }
+                } else {
+                    for epoch in 0..epochs {
+                        run_jgmp_mse_epoch(
+                            model,
+                            &mut opt,
+                            &graphs,
+                            jf,
+                            batch_size,
+                            1.0,
+                            num_joins,
+                            self.selfsupervised_factor,
+                            epoch,
+                            &dev,
+                        )?;
+                    }
+                }
+
+                let mut q_errors = Vec::with_capacity(graphs.len());
+                let mut total_val_loss = 0.0f64;
+                let mut val_batches = 0usize;
+
+                for chunk in (0..graphs.len()).collect::<Vec<_>>().chunks(batch_size) {
+                    let chunk_graphs: Vec<&crate::jgmp_featurizer::JgmpGraph> =
+                        chunk.iter().map(|&i| &graphs[i]).collect();
+                    if let Ok(batch) = crate::jgmp_featurizer::JgmpBatch::from_graphs(
+                        &chunk_graphs,
+                        num_joins,
+                        &dev,
+                    ) && let Ok(preds) = model.forward_jgmp(&batch)
+                    {
+                        if let Ok(loss) = compute_mse_loss(&preds, &batch.target)
+                            && let Ok(l) = loss.to_scalar::<f32>()
+                        {
+                            total_val_loss += l as f64;
+                            val_batches += 1;
+                        }
+                        if let Ok(pred_vals) = preds.flatten_all().and_then(|t| t.to_vec1::<f32>())
+                        {
+                            for (pred_log, g) in pred_vals.into_iter().zip(chunk_graphs) {
+                                let pred_act = (pred_log as f64).exp().max(1.0);
+                                let true_act = (g.target_cardinality as f64).exp().max(1.0);
+                                let q = (pred_act / true_act).max(true_act / pred_act);
+                                q_errors.push(q);
+                            }
+                        }
+                    }
+                }
+
+                q_errors.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let qmean = if !q_errors.is_empty() {
+                    q_errors.iter().sum::<f64>() / q_errors.len() as f64
+                } else {
+                    1.0
+                };
+                let val_loss = if val_batches > 0 {
+                    total_val_loss / val_batches as f64
+                } else {
+                    0.0
+                };
+
+                self.clear_cache();
+                return Ok(EvalMetrics {
+                    val_loss,
+                    q50: percentile(&q_errors, 0.50),
+                    q90: percentile(&q_errors, 0.90),
+                    q95: percentile(&q_errors, 0.95),
+                    q99: percentile(&q_errors, 0.99),
+                    qmax: q_errors.last().copied().unwrap_or(1.0),
+                    qmean,
+                });
             }
         }
 

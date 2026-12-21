@@ -1,4 +1,4 @@
-//! model.rs — MSCN / SetConv model built on `candle`.
+//! model.rs — MSCN / SetConv / JGMP model built on `candle`.
 //!
 //! The architecture is identical to the Python `MSCNModel` and to the
 //! `MscnModel` in `main.rs`.  This file adds two integration layers:
@@ -23,6 +23,7 @@ use std::collections::HashMap;
 pub enum ModelType {
     #[default]
     Mscn,
+    Jgmp,
 }
 
 /// Mirror of the Python `ModelConfig` dataclass.
@@ -42,6 +43,8 @@ pub struct ModelConfig {
     pub flow_feats: i64,
     #[serde(default)]
     pub model_type: ModelType,
+    #[serde(default)]
+    pub jgmp_cfg: Option<crate::jgmp_model::JgmpModelConfig>,
     #[serde(default)]
     pub max_tables: usize,
     #[serde(default)]
@@ -70,6 +73,7 @@ impl Default for ModelConfig {
             join_feats: 0,
             flow_feats: 0,
             model_type: ModelType::Mscn,
+            jgmp_cfg: None,
             max_tables: 0,
             max_preds: 0,
             max_joins: 0,
@@ -597,11 +601,16 @@ impl MscnModel {
 
 pub enum AnyModel {
     Mscn(MscnModel),
+    Jgmp(crate::jgmp_model::JgmpModel),
 }
 
 impl AnyModel {
     pub fn new(cfg: ModelConfig, device: Device) -> Self {
         match cfg.model_type {
+            ModelType::Jgmp => {
+                let j_cfg = cfg.jgmp_cfg.clone().unwrap_or_default();
+                AnyModel::Jgmp(crate::jgmp_model::JgmpModel::new(j_cfg, device))
+            }
             ModelType::Mscn => AnyModel::Mscn(MscnModel::new(cfg, device)),
         }
     }
@@ -609,30 +618,50 @@ impl AnyModel {
     pub fn param_count(&self) -> usize {
         match self {
             AnyModel::Mscn(m) => m.param_count(),
+            AnyModel::Jgmp(m) => {
+                let data = m.varmap().data().lock().unwrap();
+                data.values().map(|v| v.shape().elem_count()).sum()
+            }
         }
     }
 
     pub fn forward_t(&self, xbatch: &XBatch, train: bool) -> candle_core::Result<Tensor> {
         match self {
             AnyModel::Mscn(m) => m.forward_t(xbatch, train),
+            AnyModel::Jgmp(_) => {
+                candle_core::bail!("forward_t called on JGMP model: use forward_jgmp instead")
+            }
+        }
+    }
+
+    pub fn forward_jgmp(
+        &self,
+        batch: &crate::jgmp_featurizer::JgmpBatch,
+    ) -> candle_core::Result<Tensor> {
+        match self {
+            AnyModel::Jgmp(m) => m.forward(batch),
+            _ => candle_core::bail!("forward_jgmp called on non-JGMP model"),
         }
     }
 
     pub fn device(&self) -> &Device {
         match self {
             AnyModel::Mscn(m) => m.device(),
+            AnyModel::Jgmp(m) => m.device(),
         }
     }
 
     pub fn varmap(&self) -> &VarMap {
         match self {
             AnyModel::Mscn(m) => &m.varmap,
+            AnyModel::Jgmp(m) => m.varmap(),
         }
     }
 
     pub fn collect_weights(&self) -> HashMap<String, Vec<f32>> {
         match self {
             AnyModel::Mscn(m) => m.collect_weights(),
+            AnyModel::Jgmp(m) => m.collect_weights(),
         }
     }
 
@@ -642,12 +671,14 @@ impl AnyModel {
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
             AnyModel::Mscn(m) => m.load_state_dict(state),
+            AnyModel::Jgmp(m) => m.load_state_dict(state),
         }
     }
 
     pub fn save_weights(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
         match self {
             AnyModel::Mscn(m) => m.save_weights(path),
+            AnyModel::Jgmp(m) => m.save_weights(path),
         }
     }
 
@@ -657,6 +688,7 @@ impl AnyModel {
     ) -> Result<(), Box<dyn std::error::Error>> {
         match self {
             AnyModel::Mscn(m) => m.load_weights(path),
+            AnyModel::Jgmp(m) => m.load_weights(path),
         }
     }
 
@@ -682,6 +714,7 @@ impl AnyModel {
                 batch, table_data, max_t, t_dim, tmask, pred_data, max_p, p_dim, pmask, join_data,
                 max_j, j_dim, jmask,
             ),
+            AnyModel::Jgmp(_) => vec![0.0f32; batch],
         }
     }
 }
