@@ -4,6 +4,7 @@ members = [
     "optd/connectors/datafusion",
     "optd/sketches",
     "optd/catalog",
+    "lce",
 ]
 resolver = "2"
 

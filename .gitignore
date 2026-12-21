@@ -10,3 +10,8 @@
 
 # OS local metadata
 .DS_Store
+
+# Local offline datasets and model checkpoints.
+/data
+/queries_json
+/lce/models

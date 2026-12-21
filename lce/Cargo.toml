@@ -1,0 +1,16 @@
+[package]
+name = "lce"
+version = "0.1.0"
+edition = "2024"
+description = "Learned cardinality estimators (MSCN and JGMP) for optd"
+license = "MIT"
+
+[dependencies]
+candle-core = { version = "0.11.0", default-features = false }
+candle-nn = { version = "0.11.0", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+walkdir = "2.3"
+csv = "1.3"
+rand = "0.8"
