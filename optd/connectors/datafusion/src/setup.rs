@@ -6,7 +6,7 @@
 //! ./scripts/setup_test_data.sh
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use datafusion::error::{DataFusionError, Result as DFResult};
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -78,6 +78,34 @@ pub async fn register_job_tables(ctx: &SessionContext) -> DFResult<()> {
         "./scripts/setup_test_data.sh job",
     )
     .await
+}
+
+/// Registers the listed tables from Parquet files (`<table>.parquet`) in `data_dir`.
+pub async fn register_parquet_tables_from_dir(
+    ctx: &SessionContext,
+    tables: &[&str],
+    data_dir: &Path,
+) -> DFResult<Vec<String>> {
+    let mut registered = Vec::with_capacity(tables.len());
+    for &table in tables {
+        let path = data_dir.join(format!("{table}.parquet"));
+        if !path.exists() {
+            return Err(DataFusionError::External(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing parquet file: {}", path.display()),
+            ))));
+        }
+
+        ctx.register_parquet(
+            table,
+            path.to_string_lossy().as_ref(),
+            ParquetReadOptions::default(),
+        )
+        .await?;
+        registered.push(table.to_string());
+    }
+
+    Ok(registered)
 }
 
 async fn register_parquet_tables(

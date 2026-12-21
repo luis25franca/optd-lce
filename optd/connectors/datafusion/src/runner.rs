@@ -116,6 +116,7 @@ pub struct OptdRunner {
     session: SessionContext,
     statistics_source: StatisticsSource,
     last_observation: Mutex<Option<StatementObservation>>,
+    last_physical_plan: Mutex<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>,
     query_history: Option<QueryHistory>,
 }
 
@@ -160,6 +161,15 @@ pub enum RunnerOutput {
     },
 }
 
+/// Output and split timings from [`OptdRunner::plan_and_execute_sql`].
+pub struct ExecutedPlanResult {
+    pub row_count: usize,
+    pub physical_plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+    pub planned_query: PlannedQuery,
+    pub opt_time: Duration,
+    pub exec_time: Duration,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum IrExecutionPath {
     Logical,
@@ -175,6 +185,21 @@ impl OptdRunner {
             session,
             statistics_source: StatisticsSource::Runtime(runtime_stats),
             last_observation: Mutex::new(None),
+            last_physical_plan: Mutex::new(None),
+            query_history: None,
+        }
+    }
+
+    /// Creates a runner that collects full-scan HLL and SpaceSaving sketches.
+    pub fn with_full_scan_sketches(session: SessionContext) -> Self {
+        register_explain_udfs(&session);
+        let runtime_stats =
+            RuntimeStatisticsCatalogBuilder::new(session.clone()).with_full_scan_sketches();
+        Self {
+            session,
+            statistics_source: StatisticsSource::Runtime(runtime_stats),
+            last_observation: Mutex::new(None),
+            last_physical_plan: Mutex::new(None),
             query_history: None,
         }
     }
@@ -196,6 +221,7 @@ impl OptdRunner {
                 catalog_name: catalog_name.into(),
             },
             last_observation: Mutex::new(None),
+            last_physical_plan: Mutex::new(None),
             query_history: None,
         }
     }
@@ -254,6 +280,76 @@ impl OptdRunner {
             .clone()
     }
 
+    /// Returns the physical plan executed by the most recent `execute_sql*` call, if any.
+    pub fn last_physical_plan(&self) -> Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        self.last_physical_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Plans, optimizes, and executes a SQL query, returning separate optimization
+    /// and execution timings alongside the executed physical plan and IR `PlannedQuery`.
+    pub async fn plan_and_execute_sql(
+        &self,
+        sql: &str,
+    ) -> Result<ExecutedPlanResult, DFSqlLogicTestError> {
+        let failed = |msg: String| {
+            DFSqlLogicTestError::DataFusion(datafusion::error::DataFusionError::Execution(msg))
+        };
+        let opt_start = std::time::Instant::now();
+        let logical = self
+            .parse_logical_plan(sql)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let planned_query = self
+            .optimized_ir_from_logical_plan(&logical)
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let state = self.session.state();
+        let physical_plan = if self.physical_planning_enabled() {
+            match to_physical_plan(&planned_query, &self.session).await {
+                Ok(plan) => DefaultPhysicalPlanner::default()
+                    .optimize_physical_plan(plan, &state, |_, _| {})
+                    .map_err(DFSqlLogicTestError::DataFusion)?,
+                Err(ToPhysicalError::Unsupported(_)) => {
+                    let df_logical = to_logical_plan(&planned_query, &self.session)
+                        .await
+                        .map_err(|e| failed(e.to_string()))?;
+                    state
+                        .create_physical_plan(&df_logical)
+                        .await
+                        .map_err(DFSqlLogicTestError::DataFusion)?
+                }
+                Err(e) => return Err(failed(e.to_string())),
+            }
+        } else {
+            let df_logical = to_logical_plan(&planned_query, &self.session)
+                .await
+                .map_err(|e| failed(e.to_string()))?;
+            state
+                .create_physical_plan(&df_logical)
+                .await
+                .map_err(DFSqlLogicTestError::DataFusion)?
+        };
+        let opt_time = opt_start.elapsed();
+
+        let exec_start = std::time::Instant::now();
+        let batches = collect(Arc::clone(&physical_plan), state.task_ctx())
+            .await
+            .map_err(DFSqlLogicTestError::DataFusion)?;
+        let exec_time = exec_start.elapsed();
+        let row_count = batches.iter().map(RecordBatch::num_rows).sum();
+
+        Ok(ExecutedPlanResult {
+            row_count,
+            physical_plan,
+            planned_query,
+            opt_time,
+            exec_time,
+        })
+    }
+
     pub async fn execute_sql(&self, sql: &str) -> Result<RunnerOutput, DFSqlLogicTestError> {
         self.execute_sql_with_history(sql).await.result
     }
@@ -263,6 +359,10 @@ impl OptdRunner {
     pub async fn execute_sql_with_history(&self, sql: &str) -> RunnerExecution {
         *self
             .last_observation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .last_physical_plan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let state = self.session.state();
@@ -612,16 +712,19 @@ impl OptdRunner {
         let plan = to_logical_plan(planned, &self.session)
             .await
             .map_err(|e| TryViaIrError::Failed(e.to_string()))?;
-        let df = self
-            .session
-            .execute_logical_plan(plan)
+        let state = self.session.state();
+        let physical = state
+            .create_physical_plan(&plan)
             .await
             .map_err(|e| TryViaIrError::Failed(e.to_string()))?;
-        let schema = df.schema().inner().clone();
-        let batches = df
-            .collect()
+        let schema = physical.schema();
+        let batches = collect(Arc::clone(&physical), state.task_ctx())
             .await
             .map_err(|e| TryViaIrError::Failed(e.to_string()))?;
+        *self
+            .last_physical_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(physical);
         let schema = batches.first().map(|b| b.schema()).unwrap_or(schema);
         Ok((schema, batches))
     }
@@ -636,9 +739,13 @@ impl OptdRunner {
             .optimize_physical_plan(plan, &state, |_, _| {})
             .map_err(ToPhysicalError::Build)?;
         let schema = plan.schema();
-        let batches = collect(plan, state.task_ctx())
+        let batches = collect(Arc::clone(&plan), state.task_ctx())
             .await
             .map_err(ToPhysicalError::Build)?;
+        *self
+            .last_physical_plan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
         let schema = batches.first().map(|b| b.schema()).unwrap_or(schema);
         Ok((schema, batches))
     }

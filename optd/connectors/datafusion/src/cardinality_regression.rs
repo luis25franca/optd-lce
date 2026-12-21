@@ -127,6 +127,14 @@ impl CardinalityRegressionHarness {
                     query_name, node.path
                 )));
             }
+            #[cfg(feature = "lce")]
+            let profile = if optd_core::lce::is_lce_active_for(&analyses) {
+                analyses.get::<optd_core::LceCardinalityEstimation>(&planned.query, node.operator)
+            } else {
+                analyses.get::<CardinalityEstimationV1>(&planned.query, node.operator)
+            }
+            .map_err(|error| CardinalityRegressionError::Analysis(error.to_string()))?;
+            #[cfg(not(feature = "lce"))]
             let profile = analyses
                 .get::<CardinalityEstimationV1>(&planned.query, node.operator)
                 .map_err(|error| CardinalityRegressionError::Analysis(error.to_string()))?;

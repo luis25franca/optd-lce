@@ -1,6 +1,8 @@
 use std::{error::Error, fs, path::PathBuf, sync::Arc};
 
 use clap::Parser;
+#[cfg(feature = "lce")]
+use clap::ValueEnum;
 use datafusion::arrow::array::{ArrayRef, Float64Array, Int64Array, StringArray};
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
@@ -75,7 +77,109 @@ struct Args {
     /// Override DataFusion target partitions before registering benchmark tables.
     #[arg(long)]
     target_partitions: Option<usize>,
+
+    /// Load a saved MSCN/JGMP checkpoint for learned cardinality estimation.
+    #[cfg(feature = "lce")]
+    #[arg(long, value_name = "PATH")]
+    lce_model: Option<PathBuf>,
+
+    /// Enable online LCE telemetry collection and periodic retraining as queries run.
+    #[cfg(feature = "lce")]
+    #[arg(long, default_value_t = false)]
+    lce_online: bool,
+
+    /// Model architecture to use when `--lce-online` is enabled.
+    #[cfg(feature = "lce")]
+    #[arg(long, value_enum, default_value = "mscn")]
+    lce_online_model: LceOnlineModel,
+
+    /// Retrain interval (number of executed queries) when `--lce-online` is enabled.
+    #[cfg(feature = "lce")]
+    #[arg(long, default_value_t = 5)]
+    lce_retrain_interval: usize,
+
+    /// Training epochs per retrain cycle when `--lce-online` is enabled.
+    #[cfg(feature = "lce")]
+    #[arg(long, default_value_t = 50)]
+    lce_epochs: usize,
+
+    /// Save the online-trained LCE checkpoint to this path after retraining and on exit.
+    #[cfg(feature = "lce")]
+    #[arg(long, value_name = "PATH", requires = "lce_online")]
+    lce_save_model: Option<PathBuf>,
 }
+
+#[cfg(feature = "lce")]
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LceOnlineModel {
+    Mscn,
+    Jgmp,
+}
+
+#[cfg(feature = "lce")]
+struct InteractiveOnlineLce {
+    trainer: optd_datafusion::telemetry::OnlineLceTrainer,
+    epochs: usize,
+    lr: f64,
+    batch_size: usize,
+    save_path: Option<PathBuf>,
+    query_counter: usize,
+}
+
+#[cfg(feature = "lce")]
+impl InteractiveOnlineLce {
+    fn ingest(
+        &mut self,
+        plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        row_count: usize,
+    ) {
+        self.query_counter += 1;
+        let qname = format!("cli_q{}", self.query_counter);
+        match self.trainer.ingest_plan_and_maybe_retrain(
+            plan,
+            &qname,
+            row_count,
+            self.epochs,
+            self.lr,
+            self.batch_size,
+        ) {
+            Ok(Some(metrics)) => {
+                eprintln!(
+                    "[lce-online] retrained after {} queries (q50={:.2}, q95={:.2})",
+                    self.query_counter, metrics.q50, metrics.q95
+                );
+                if let Some(ref path) = self.save_path {
+                    self.save_to(path);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                eprintln!("[lce-online] retrain failed: {err}");
+            }
+        }
+    }
+
+    fn save_if_configured(&self) {
+        if let Some(ref path) = self.save_path
+            && self.trainer.estimator.is_some()
+        {
+            self.save_to(path);
+        }
+    }
+
+    fn save_to(&self, path: &PathBuf) {
+        match self.trainer.save_estimator(path) {
+            Ok(()) => eprintln!("[lce-online] saved checkpoint to {}", path.display()),
+            Err(err) => eprintln!(
+                "[lce-online] failed to save checkpoint to {}: {err}",
+                path.display()
+            ),
+        }
+    }
+}
+
+#[cfg(not(feature = "lce"))]
+struct InteractiveOnlineLce;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -121,6 +225,70 @@ async fn main() -> Result<(), Box<dyn Error>> {
         register_job_tables(&session).await?;
     }
     drop(import_guard);
+
+    #[cfg(feature = "lce")]
+    let mut online_lce = {
+        if let Some(ref model_path) = args.lce_model {
+            let est = lce::estimator::CardinalityEstimator::load_checkpoint(model_path)?;
+            optd_core::lce::lce_global_state().set_estimator(Some(est));
+            optd_core::lce::set_use_lce(true);
+            eprintln!("[lce] loaded checkpoint from {}", model_path.display());
+        } else if optd_core::is_lce_active() {
+            eprintln!("[lce] loaded startup checkpoint from OPTD_LCE_MODEL_PATH");
+        }
+
+        if args.lce_online {
+            let mut tables: Vec<String> = session
+                .catalog("datafusion")
+                .and_then(|cat| cat.schema("public"))
+                .map(|schema| schema.table_names())
+                .unwrap_or_default();
+            tables.sort();
+            if tables.is_empty() {
+                eprintln!("[lce-online] no registered tables in datafusion.public; skipping");
+                None
+            } else {
+                let kind = match args.lce_online_model {
+                    LceOnlineModel::Mscn => optd_datafusion::telemetry::LceModelKind::MscnSampleBm,
+                    LceOnlineModel::Jgmp => optd_datafusion::telemetry::LceModelKind::Jgmp,
+                };
+                let meta = optd_datafusion::telemetry::populate_sample_context_from_session(
+                    &session, &tables, 1000,
+                )
+                .await
+                .map_err(|e| format!("failed to sample tables for --lce-online: {e}"))?;
+                let trainer = optd_datafusion::telemetry::OnlineLceTrainer::new(
+                    kind,
+                    tables.clone(),
+                    meta.sample_context,
+                    meta.column_stats,
+                    100_000,
+                    args.lce_retrain_interval.max(1),
+                )
+                .with_table_row_counts(meta.table_row_counts);
+                eprintln!(
+                    "[lce-online] enabled ({:?}) on {} table(s), retrain every {} queries, epochs={}",
+                    kind,
+                    tables.len(),
+                    args.lce_retrain_interval.max(1),
+                    args.lce_epochs
+                );
+                Some(InteractiveOnlineLce {
+                    trainer,
+                    epochs: args.lce_epochs,
+                    lr: 0.0005,
+                    batch_size: 32,
+                    save_path: args.lce_save_model.clone(),
+                    query_counter: 0,
+                })
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(not(feature = "lce"))]
+    let mut online_lce: Option<InteractiveOnlineLce> = None;
+
     let runner = match catalog_db.as_ref() {
         Some(db) => OptdRunner::new_with_persistent_catalog(session, "datafusion", db.clone()),
         None => OptdRunner::new(session),
@@ -139,7 +307,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     if args.commands.is_empty() && args.files.is_empty() {
-        repl(&runner).await?;
+        repl(&runner, &mut online_lce).await?;
     }
 
     for sql in args.commands {
@@ -148,7 +316,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.direct_physical_plan {
             print_direct_physical_plan(&runner, &sql).await?;
         } else {
-            execute_script(&runner, &sql).await?;
+            execute_script(&runner, &sql, &mut online_lce).await?;
         }
     }
 
@@ -159,8 +327,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.direct_physical_plan {
             print_direct_physical_plan(&runner, &sql).await?;
         } else {
-            execute_script(&runner, &sql).await?;
+            execute_script(&runner, &sql, &mut online_lce).await?;
         }
+    }
+
+    #[cfg(feature = "lce")]
+    if let Some(ref online) = online_lce {
+        online.save_if_configured();
     }
 
     drop(runner);
@@ -170,7 +343,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn repl(runner: &OptdRunner) -> Result<(), Box<dyn Error>> {
+async fn repl(
+    runner: &OptdRunner,
+    online_lce: &mut Option<InteractiveOnlineLce>,
+) -> Result<(), Box<dyn Error>> {
     let mut editor = DefaultEditor::new()?;
     let mut buffer = String::new();
 
@@ -202,7 +378,7 @@ async fn repl(runner: &OptdRunner) -> Result<(), Box<dyn Error>> {
 
                 let (statements, trailing) = split_complete_statements(&buffer);
                 for statement in statements {
-                    if let Err(err) = execute_statement(runner, &statement).await {
+                    if let Err(err) = execute_statement(runner, &statement, online_lce).await {
                         eprintln!("{err}");
                     }
                 }
@@ -220,9 +396,13 @@ async fn repl(runner: &OptdRunner) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn execute_script(runner: &OptdRunner, sql: &str) -> Result<(), Box<dyn Error>> {
+async fn execute_script(
+    runner: &OptdRunner,
+    sql: &str,
+    online_lce: &mut Option<InteractiveOnlineLce>,
+) -> Result<(), Box<dyn Error>> {
     for statement in split_statements(sql) {
-        execute_statement(runner, &statement).await?;
+        execute_statement(runner, &statement, online_lce).await?;
     }
     Ok(())
 }
@@ -244,7 +424,11 @@ async fn print_logical_physical_plan(runner: &OptdRunner, sql: &str) -> Result<(
     Ok(())
 }
 
-async fn execute_statement(runner: &OptdRunner, statement: &str) -> Result<(), Box<dyn Error>> {
+async fn execute_statement(
+    runner: &OptdRunner,
+    statement: &str,
+    online_lce: &mut Option<InteractiveOnlineLce>,
+) -> Result<(), Box<dyn Error>> {
     if runner.log_explain_steps_enabled()
         && let Err(err) = log_explain_steps(runner, statement)
     {
@@ -261,6 +445,15 @@ async fn execute_statement(runner: &OptdRunner, statement: &str) -> Result<(), B
     match execution.result? {
         RunnerOutput::StatementComplete => println!("OK"),
         RunnerOutput::Rows { schema, batches } => {
+            #[cfg(feature = "lce")]
+            if let Some(online) = online_lce.as_mut()
+                && let Some(plan) = runner.last_physical_plan()
+            {
+                let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                online.ingest(&plan, row_count);
+            }
+            #[cfg(not(feature = "lce"))]
+            let _ = online_lce;
             let batches = if batches.is_empty() {
                 vec![RecordBatch::new_empty(schema)]
             } else {
@@ -273,12 +466,21 @@ async fn execute_statement(runner: &OptdRunner, statement: &str) -> Result<(), B
 }
 
 fn log_explain_steps(runner: &OptdRunner, statement: &str) -> Result<(), Box<dyn Error>> {
-    let steps = runner.explain_steps_box_with_config(
-        statement,
+    #[cfg(feature = "lce")]
+    let config = if optd_core::is_lce_active() {
+        QueryFormatConfig::new()
+            .with_analysis::<optd_core::LceCardinalityEstimation>()
+            .with_analysis::<FreeColumns>()
+    } else {
         QueryFormatConfig::new()
             .with_analysis::<CardinalityEstimationV1>()
-            .with_analysis::<FreeColumns>(),
-    )?;
+            .with_analysis::<FreeColumns>()
+    };
+    #[cfg(not(feature = "lce"))]
+    let config = QueryFormatConfig::new()
+        .with_analysis::<CardinalityEstimationV1>()
+        .with_analysis::<FreeColumns>();
+    let steps = runner.explain_steps_box_with_config(statement, config)?;
     for step in &steps {
         println!("-- explain_steps step={} pass={}", step.step, step.pass);
         println!("{}", step.plan);

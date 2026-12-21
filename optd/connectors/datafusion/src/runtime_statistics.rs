@@ -25,6 +25,7 @@ type RuntimeStatisticsResult<T> = Result<T, String>;
 struct StatsCacheKey {
     table: String,
     columns: Vec<String>,
+    full_scan: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -93,36 +94,8 @@ impl RuntimeStatisticsCatalogBuilder {
                 .map_err(|e| e.to_string())?;
 
             let statistics = if self.full_scan_sketches {
-                let columns = scan.columns.iter().map(String::as_str).collect::<Vec<_>>();
-                let statistics = collect_full_scan_statistics(&self.session, &scan.table, &columns)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let hll_columns = statistics
-                    .column_statistics
-                    .values()
-                    .filter(|column| {
-                        column
-                            .sketches
-                            .as_ref()
-                            .is_some_and(|sketch| sketch.distinct_values.is_some())
-                    })
-                    .count();
-                let space_saving_columns = statistics
-                    .column_statistics
-                    .values()
-                    .filter(|column| {
-                        column
-                            .sketches
-                            .as_ref()
-                            .is_some_and(|sketch| sketch.frequent_values.is_some())
-                    })
-                    .count();
-                eprintln!(
-                    "runtime statistics: full scan table={table_ref:?} rows={:?} columns={} hll_columns={hll_columns} spacesaving_columns={space_saving_columns}",
-                    statistics.row_count,
-                    statistics.column_statistics.len(),
-                );
-                statistics
+                self.cached_full_scan_statistics(&scan.table, &scan.columns)
+                    .await?
             } else {
                 self.cached_table_statistics(&scan.table, provider.as_ref(), &scan.columns)
                     .await?
@@ -160,6 +133,105 @@ impl RuntimeStatisticsCatalogBuilder {
         self.cache.lock().await.len()
     }
 
+    async fn cached_full_scan_statistics(
+        &self,
+        table: &TableReference,
+        columns: &BTreeSet<String>,
+    ) -> RuntimeStatisticsResult<TableStatistics> {
+        let col_vec = columns.iter().cloned().collect::<Vec<_>>();
+        let key = StatsCacheKey {
+            table: table.to_string(),
+            columns: col_vec.clone(),
+            full_scan: true,
+        };
+        if let Some(statistics) = self.cache.lock().await.get(&key).cloned() {
+            return Ok(statistics);
+        }
+
+        // Reuse cached per-column sketches from prior queries on the same table when possible.
+        let mut merged_row_count: Option<usize> = None;
+        let mut merged_size_bytes: Option<usize> = None;
+        let mut merged_cols = BTreeMap::new();
+        {
+            let cache = self.cache.lock().await;
+            for (k, v) in cache.iter() {
+                if k.full_scan && k.table == key.table {
+                    if merged_row_count.is_none() {
+                        merged_row_count = v.row_count;
+                    }
+                    if merged_size_bytes.is_none() {
+                        merged_size_bytes = v.size_bytes;
+                    }
+                    for c in &col_vec {
+                        if !merged_cols.contains_key(c)
+                            && let Some(stat) = v.column_statistics.get(c)
+                        {
+                            merged_cols.insert(c.clone(), stat.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let missing: Vec<&str> = col_vec
+            .iter()
+            .filter(|c| !merged_cols.contains_key(c.as_str()))
+            .map(String::as_str)
+            .collect();
+        if missing.is_empty() && merged_row_count.is_some() {
+            let stats = TableStatistics {
+                row_count: merged_row_count,
+                size_bytes: merged_size_bytes,
+                column_statistics: merged_cols,
+                constraints: Default::default(),
+            };
+            self.cache.lock().await.insert(key, stats.clone());
+            return Ok(stats);
+        }
+
+        let fetched = collect_full_scan_statistics(&self.session, table, &missing)
+            .await
+            .map_err(|e| e.to_string())?;
+        let row_count = fetched.row_count.or(merged_row_count);
+        let size_bytes = fetched.size_bytes.or(merged_size_bytes);
+        for (c, stat) in fetched.column_statistics {
+            merged_cols.insert(c, stat);
+        }
+        let statistics = TableStatistics {
+            row_count,
+            size_bytes,
+            column_statistics: merged_cols,
+            constraints: Default::default(),
+        };
+        let table_ref = table_ref_from_df(table);
+        let hll_columns = statistics
+            .column_statistics
+            .values()
+            .filter(|column| {
+                column
+                    .sketches
+                    .as_ref()
+                    .is_some_and(|sketch| sketch.distinct_values.is_some())
+            })
+            .count();
+        let space_saving_columns = statistics
+            .column_statistics
+            .values()
+            .filter(|column| {
+                column
+                    .sketches
+                    .as_ref()
+                    .is_some_and(|sketch| sketch.frequent_values.is_some())
+            })
+            .count();
+        eprintln!(
+            "runtime statistics: full scan table={table_ref:?} rows={:?} columns={} hll_columns={hll_columns} spacesaving_columns={space_saving_columns}",
+            statistics.row_count,
+            statistics.column_statistics.len(),
+        );
+        self.cache.lock().await.insert(key, statistics.clone());
+        Ok(statistics)
+    }
+
     async fn cached_table_statistics(
         &self,
         table: &TableReference,
@@ -170,6 +242,7 @@ impl RuntimeStatisticsCatalogBuilder {
         let key = StatsCacheKey {
             table: table.to_string(),
             columns: columns.clone(),
+            full_scan: false,
         };
         if let Some(statistics) = self.cache.lock().await.get(&key).cloned() {
             return Ok(statistics);

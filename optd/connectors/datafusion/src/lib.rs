@@ -12,6 +12,8 @@ pub mod setup;
 pub mod slt_reference;
 pub mod statistics;
 mod statistics_udfs;
+#[cfg(feature = "lce")]
+pub mod telemetry;
 #[cfg(test)]
 mod test_utils;
 pub mod to_df_logical;
