@@ -13,11 +13,11 @@ use std::time::{Duration, Instant};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use lce::estimator::SubplanQuery;
+pub use optd_core::lce::canonical_resolved_signature;
 use optd_core::lce::{
-    LceFeatureExtractor, LceStats, lce_global_state, lce_stats, reset_lce_stats, set_use_lce,
+    EstimateRecorder, LceStats, clear_v1_light_cache, lce_global_state, lce_stats, reset_lce_stats,
+    set_use_lce, set_v1_light_mode,
 };
-use optd_core::{CardinalityEstimationV1, PlannedQuery, Relation};
 use serde::{Deserialize, Serialize};
 
 use crate::cardinality_regression::{QuerySpec, load_query_specs};
@@ -25,8 +25,8 @@ use crate::config::OptdExtensionConfig;
 use crate::runner::{ExecutedPlanResult, OptdRunner};
 use crate::setup::{JOB_TABLES, TPCH_TABLES, register_parquet_tables_from_dir};
 use crate::telemetry::{
-    LceModelKind, OnlineLceTrainer, RawQueryTelemetry, collect_raw_query_telemetry,
-    populate_sample_context_from_session,
+    LceModelKind, OnlineLceTrainer, RawQueryTelemetry, TableNameResolver,
+    collect_raw_query_telemetry_with_resolver, populate_sample_context_from_session,
 };
 
 /// Built-in benchmark dataset.
@@ -92,6 +92,7 @@ pub enum SplitMode {
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkStrategy {
     V1Default,
+    V1Light,
     V1Sketches,
     MscnSampleBm,
     Jgmp,
@@ -102,6 +103,7 @@ impl BenchmarkStrategy {
     pub fn label(self) -> &'static str {
         match self {
             Self::V1Default => "v1_default",
+            Self::V1Light => "v1_light",
             Self::V1Sketches => "v1_sketches",
             Self::MscnSampleBm => "mscn_sample_bm",
             Self::Jgmp => "jgmp",
@@ -119,12 +121,13 @@ pub fn parse_strategies(spec: &str) -> Result<Vec<BenchmarkStrategy>, String> {
         }
         let parsed = match token.as_str() {
             "v1_default" => BenchmarkStrategy::V1Default,
+            "v1_light" => BenchmarkStrategy::V1Light,
             "v1_sketches" => BenchmarkStrategy::V1Sketches,
             "mscn_sample_bm" => BenchmarkStrategy::MscnSampleBm,
             "jgmp" => BenchmarkStrategy::Jgmp,
             other => {
                 return Err(format!(
-                    "unknown strategy '{other}' (expected one of: v1_default, v1_sketches, mscn_sample_bm, jgmp)"
+                    "unknown strategy '{other}' (expected one of: v1_default, v1_light, v1_sketches, mscn_sample_bm, jgmp)"
                 ));
             }
         };
@@ -158,6 +161,15 @@ pub struct LceBenchmarkConfig {
     pub train_json_dir: Option<PathBuf>,
     pub train_samples: usize,
     pub val_samples: usize,
+    pub repeat: usize,
+}
+
+/// Timing snapshot for one repeat of a strategy.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct RepeatTiming {
+    pub opt_secs: f64,
+    pub exec_secs: f64,
+    pub e2e_secs: f64,
 }
 
 /// Raw per-strategy execution and Q-error accumulators.
@@ -171,8 +183,12 @@ pub struct StrategySummary {
     pub exec_time: Duration,
     pub exec_times_ms: Vec<f64>,
     pub q_errors: Vec<f64>,
+    pub q_errors_by_key: HashMap<(String, String), f64>,
+    pub covered_subplans: usize,
+    pub total_subplans: usize,
     pub lce_stats: LceStats,
     pub per_query: HashMap<String, (Duration, Duration)>,
+    pub repeat_timings: Vec<RepeatTiming>,
 }
 
 /// Serializable metrics for one evaluated strategy.
@@ -186,16 +202,40 @@ pub struct StrategyReport {
     pub opt_secs: f64,
     pub exec_secs: f64,
     pub e2e_secs: f64,
+    #[serde(default)]
+    pub opt_secs_min: Option<f64>,
+    #[serde(default)]
+    pub opt_secs_max: Option<f64>,
+    #[serde(default)]
+    pub exec_secs_min: Option<f64>,
+    #[serde(default)]
+    pub exec_secs_max: Option<f64>,
+    #[serde(default)]
+    pub e2e_secs_min: Option<f64>,
+    #[serde(default)]
+    pub e2e_secs_max: Option<f64>,
     pub p50_exec_ms: Option<f64>,
     pub p90_exec_ms: Option<f64>,
     pub q50: Option<f64>,
     pub q90: Option<f64>,
     pub q95: Option<f64>,
     pub qmax: Option<f64>,
+    #[serde(default)]
+    pub covered_subplans: usize,
+    #[serde(default)]
+    pub total_subplans: usize,
+    #[serde(default)]
+    pub subplan_coverage: Option<f64>,
     pub lce_hits: u64,
     pub lce_fallbacks: u64,
     pub lce_passthroughs: u64,
     pub lce_hit_rate: Option<f64>,
+    #[serde(default)]
+    pub unseen_tables: u64,
+    #[serde(default)]
+    pub unseen_joins: u64,
+    #[serde(default)]
+    pub unseen_predicates: u64,
 }
 
 /// Serializable apples-to-apples timings on queries that succeeded in all strategies.
@@ -205,6 +245,16 @@ pub struct CommonOkReport {
     pub opt_secs: f64,
     pub exec_secs: f64,
     pub e2e_secs: f64,
+}
+
+/// Serializable apples-to-apples Q-errors on subplans covered by all strategies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommonQErrorReport {
+    pub strategy: String,
+    pub q50: Option<f64>,
+    pub q90: Option<f64>,
+    pub q95: Option<f64>,
+    pub qmax: Option<f64>,
 }
 
 /// Serializable top-level benchmark report written to `report.json`.
@@ -221,9 +271,15 @@ pub struct LceBenchmarkReport {
     pub timeout_secs: u64,
     pub data_dir: String,
     pub train_json_dir: Option<String>,
+    #[serde(default)]
+    pub repeats: usize,
     pub strategies: Vec<StrategyReport>,
     pub common_ok_count: usize,
     pub common_ok: Vec<CommonOkReport>,
+    #[serde(default)]
+    pub common_qerror_count: usize,
+    #[serde(default)]
+    pub common_qerror: Vec<CommonQErrorReport>,
 }
 
 /// Complete output of [`run_lce_benchmark`].
@@ -277,138 +333,106 @@ pub fn assign_folds(queries: &[QuerySpec], folds: usize, mode: SplitMode) -> Vec
     }
 }
 
-fn resolve_qualified_col(col: &str) -> String {
-    if let Some((tbl, name)) = col.split_once('.') {
-        format!("{}.{}", lce::resolve_table_alias(tbl), name)
+/// Fixed reference set of complete subplans and their true cardinalities per query.
+#[derive(Debug, Default, Clone)]
+pub struct ReferenceSubplans {
+    pub per_query: HashMap<String, Vec<(String, f64)>>,
+}
+
+impl ReferenceSubplans {
+    /// Records the canonical `(signature, true_rows)` pairs from a complete reference run.
+    pub fn insert_from_telemetry(&mut self, query_name: &str, raw: &RawQueryTelemetry) {
+        let mut entries = Vec::with_capacity(raw.subtrees.len());
+        let mut seen = HashSet::new();
+        for sub in &raw.subtrees {
+            let (sig, _) = canonical_resolved_signature(&sub.tables, &sub.joins, &sub.predicates);
+            if seen.insert(sig.clone()) {
+                entries.push((sig, sub.actual_rows.max(1.0)));
+            }
+        }
+        self.per_query.insert(query_name.to_string(), entries);
+    }
+
+    /// Total number of reference subplans across all queries.
+    pub fn total_subplans(&self) -> usize {
+        self.per_query.values().map(Vec::len).sum()
+    }
+}
+
+/// Score a strategy's optimizer-recorded estimates against a fixed set of reference subplans.
+///
+/// Returns `(covered_q_errors, matched_sig_to_q_error)`. Subplans with no recorded estimate
+/// are omitted and counted as uncovered by the caller.
+pub fn score_recorded_estimates(
+    refs: &[(String, f64)],
+    recorded: &HashMap<String, f64>,
+) -> (Vec<f64>, HashMap<String, f64>) {
+    let mut errs = Vec::new();
+    let mut by_sig = HashMap::new();
+    for (sig, actual_rows) in refs {
+        if let Some(&est) = recorded.get(sig)
+            && est.is_finite()
+        {
+            let actual = (*actual_rows).max(1.0);
+            let clamped = est.max(1.0);
+            let qerr = (clamped / actual).max(actual / clamped);
+            errs.push(qerr);
+            by_sig.insert(sig.clone(), qerr);
+        }
+    }
+    (errs, by_sig)
+}
+
+/// Rotate `strategies` so each repeat starts with a different strategy.
+pub fn rotated_strategies(
+    strategies: &[BenchmarkStrategy],
+    repeat_idx: usize,
+) -> Vec<BenchmarkStrategy> {
+    if strategies.is_empty() {
+        return Vec::new();
+    }
+    let shift = repeat_idx % strategies.len();
+    strategies[shift..]
+        .iter()
+        .chain(strategies[..shift].iter())
+        .copied()
+        .collect()
+}
+
+fn median_and_spread(vals: &[f64]) -> (f64, Option<f64>, Option<f64>) {
+    if vals.is_empty() {
+        return (0.0, None, None);
+    }
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let min = sorted[0];
+    let max = sorted[sorted.len() - 1];
+    let mid = sorted.len() / 2;
+    let med = if sorted.len() % 2 == 1 {
+        sorted[mid]
     } else {
-        col.to_string()
-    }
-}
-
-/// Build `(full_signature, table_set_key)` after normalizing table aliases and join order.
-pub fn canonical_resolved_signature(
-    tables: &[String],
-    joins: &[String],
-    predicates: &[lce::featurizer::Predicate],
-) -> (String, String) {
-    let mut resolved_tables: Vec<String> = tables
-        .iter()
-        .map(|t| lce::resolve_table_alias(t).to_string())
-        .collect();
-    resolved_tables.sort();
-    resolved_tables.dedup();
-    let table_key = resolved_tables.join(",");
-
-    let mut resolved_joins: Vec<String> = joins
-        .iter()
-        .map(|j| {
-            if let Some((l, r)) = j.split_once('=') {
-                let l_res = resolve_qualified_col(l.trim());
-                let r_res = resolve_qualified_col(r.trim());
-                lce::estimator::canonical_join(&format!("{l_res} = {r_res}"))
-            } else {
-                j.trim().to_string()
-            }
-        })
-        .collect();
-    resolved_joins.sort();
-    resolved_joins.dedup();
-
-    let resolved_preds: Vec<lce::featurizer::Predicate> = predicates
-        .iter()
-        .map(|p| lce::featurizer::Predicate {
-            column: resolve_qualified_col(&p.column),
-            operator: p.operator.clone(),
-            value: p.value.clone(),
-        })
-        .collect();
-
-    let full_sig =
-        lce::canonical_subplan_signature(&resolved_tables, &resolved_joins, &resolved_preds);
-    (full_sig, table_key)
-}
-
-fn collect_v1_estimates_by_sig(
-    planned: &PlannedQuery,
-) -> (HashMap<String, f64>, HashMap<String, f64>) {
-    let mut exact_map = HashMap::new();
-    let mut table_map = HashMap::new();
-    let Some(root) = planned.query.root() else {
-        return (exact_map, table_map);
+        0.5 * (sorted[mid - 1] + sorted[mid])
     };
-    let mut analyses = planned.analyze();
-    let mut stack = vec![root];
-    let mut visited = HashSet::new();
-    while let Some(op) = stack.pop() {
-        if !visited.insert(op) {
-            continue;
-        }
-        let feats = LceFeatureExtractor::extract(op, &planned.query);
-        if !feats.unsupported
-            && !feats.tables.is_empty()
-            && let Ok(prof) = analyses.get::<CardinalityEstimationV1>(&planned.query, op)
-        {
-            let est = prof.rows.value.max(1.0);
-            let (full_sig, table_key) =
-                canonical_resolved_signature(&feats.tables, &feats.joins, &feats.predicates);
-            exact_map.entry(full_sig).or_insert(est);
-            table_map.entry(table_key).or_insert(est);
-        }
-        for child in op.get(&planned.query).inputs() {
-            stack.push(child);
-        }
-    }
-    (exact_map, table_map)
+    (med, Some(min), Some(max))
 }
 
-/// Compute per-subtree Q-errors by matching executed physical-plan subtrees in `raw`
-/// against the active strategy's estimates on `planned`.
-pub fn compute_subtree_q_errors(
+fn install_session_metadata(
+    est: &mut lce::estimator::CardinalityEstimator,
     strategy: BenchmarkStrategy,
-    planned: &PlannedQuery,
-    raw: &RawQueryTelemetry,
-) -> Vec<f64> {
-    let (exact_v1, table_v1) = collect_v1_estimates_by_sig(planned);
-    let mut errs = Vec::with_capacity(raw.subtrees.len());
-    for sub in &raw.subtrees {
-        let actual = sub.actual_rows.max(1.0);
-        let (full_sig, table_key) =
-            canonical_resolved_signature(&sub.tables, &sub.joins, &sub.predicates);
-        let v1_est = || {
-            exact_v1
-                .get(&full_sig)
-                .or_else(|| table_v1.get(&table_key))
-                .copied()
-        };
-        let est = match strategy {
-            BenchmarkStrategy::V1Default | BenchmarkStrategy::V1Sketches => v1_est(),
-            BenchmarkStrategy::MscnSampleBm | BenchmarkStrategy::Jgmp => {
-                let learned = lce_global_state().estimator().and_then(|e| {
-                    let q = SubplanQuery {
-                        query_name: None,
-                        tables: sub.tables.clone(),
-                        predicates: sub.predicates.clone(),
-                        joins: sub.joins.clone(),
-                    };
-                    e.estimate_one(&q).ok()
-                });
-                learned.or_else(v1_est)
-            }
-        };
-        if let Some(e) = est
-            && e.is_finite()
-        {
-            let clamped = e.max(1.0);
-            errs.push((clamped / actual).max(actual / clamped));
-        }
+    sample_meta: &crate::telemetry::SampleMetadata,
+) {
+    est.set_sample_context(Arc::clone(&sample_meta.sample_context));
+    if matches!(strategy, BenchmarkStrategy::Jgmp) && !sample_meta.table_row_counts.is_empty() {
+        est.set_jgmp_table_row_counts(sample_meta.table_row_counts.clone());
     }
-    errs
 }
 
 fn new_session(memory_limit_mb: usize) -> Result<SessionContext, Box<dyn Error>> {
-    let cfg = SessionConfig::new()
-        .with_information_schema(true)
-        .with_option_extension(OptdExtensionConfig::default());
+    let cfg = crate::telemetry::disable_dynamic_filters(
+        SessionConfig::new()
+            .with_information_schema(true)
+            .with_option_extension(OptdExtensionConfig::default()),
+    );
     let pool_bytes = memory_limit_mb.saturating_mul(1024 * 1024);
     let runtime = RuntimeEnvBuilder::new()
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
@@ -416,30 +440,61 @@ fn new_session(memory_limit_mb: usize) -> Result<SessionContext, Box<dyn Error>>
     Ok(SessionContext::new_with_config_rt(cfg, runtime))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_queries<F>(
     runner: &OptdRunner,
+    resolver: &TableNameResolver,
     strategy: BenchmarkStrategy,
     queries: &[(usize, &QuerySpec)],
     timeout: Duration,
     record_summary: bool,
+    reference: Option<&ReferenceSubplans>,
     summary: &mut StrategySummary,
     mut on_ok: F,
 ) where
     F: FnMut(usize, &QuerySpec, &ExecutedPlanResult, RawQueryTelemetry),
 {
     for &(idx, q) in queries {
-        match tokio::time::timeout(timeout, runner.plan_and_execute_sql(&q.sql)).await {
+        let recorder: Option<EstimateRecorder> = if record_summary && reference.is_some() {
+            let rec: EstimateRecorder = Arc::new(std::sync::Mutex::new(HashMap::new()));
+            runner.set_estimate_recorder(Some(Arc::clone(&rec)));
+            Some(rec)
+        } else {
+            runner.set_estimate_recorder(None);
+            None
+        };
+
+        let result = tokio::time::timeout(timeout, runner.plan_and_execute_sql(&q.sql)).await;
+        runner.set_estimate_recorder(None);
+
+        match result {
             Ok(Ok(exec)) => {
-                let raw = collect_raw_query_telemetry(&exec.physical_plan, exec.row_count);
+                let raw = collect_raw_query_telemetry_with_resolver(
+                    &exec.physical_plan,
+                    exec.row_count,
+                    Some(resolver),
+                );
                 if record_summary {
-                    let qerrs = compute_subtree_q_errors(strategy, &exec.planned_query, &raw);
+                    if let (Some(ref_subplans), Some(rec)) = (reference, recorder)
+                        && let Some(refs) = ref_subplans.per_query.get(&q.name)
+                    {
+                        let recorded = rec
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone();
+                        let (qerrs, by_sig) = score_recorded_estimates(refs, &recorded);
+                        summary.covered_subplans += qerrs.len();
+                        summary.q_errors.extend(qerrs);
+                        for (sig, qe) in by_sig {
+                            summary.q_errors_by_key.insert((q.name.clone(), sig), qe);
+                        }
+                    }
                     summary.ok += 1;
                     summary.opt_time += exec.opt_time;
                     summary.exec_time += exec.exec_time;
                     summary
                         .exec_times_ms
                         .push(exec.exec_time.as_secs_f64() * 1000.0);
-                    summary.q_errors.extend(qerrs);
                     summary
                         .per_query
                         .insert(q.name.clone(), (exec.opt_time, exec.exec_time));
@@ -467,13 +522,39 @@ fn build_report(
     query_count: usize,
     summaries: &mut [(BenchmarkStrategy, StrategySummary)],
 ) -> LceBenchmarkReport {
+    let repeats = cfg.repeat.max(1);
     let mut strategy_reports = Vec::with_capacity(summaries.len());
     for (strategy, s) in summaries.iter_mut() {
         s.exec_times_ms.sort_by(f64::total_cmp);
         s.q_errors.sort_by(f64::total_cmp);
-        let e2e = s.opt_time + s.exec_time;
+        let (opt_secs, opt_min, opt_max) = if !s.repeat_timings.is_empty() {
+            let vals: Vec<f64> = s.repeat_timings.iter().map(|t| t.opt_secs).collect();
+            median_and_spread(&vals)
+        } else {
+            let v = s.opt_time.as_secs_f64();
+            (v, Some(v), Some(v))
+        };
+        let (exec_secs, exec_min, exec_max) = if !s.repeat_timings.is_empty() {
+            let vals: Vec<f64> = s.repeat_timings.iter().map(|t| t.exec_secs).collect();
+            median_and_spread(&vals)
+        } else {
+            let v = s.exec_time.as_secs_f64();
+            (v, Some(v), Some(v))
+        };
+        let (e2e_secs, e2e_min, e2e_max) = if !s.repeat_timings.is_empty() {
+            let vals: Vec<f64> = s.repeat_timings.iter().map(|t| t.e2e_secs).collect();
+            median_and_spread(&vals)
+        } else {
+            let v = (s.opt_time + s.exec_time).as_secs_f64();
+            (v, Some(v), Some(v))
+        };
         let hit_rate = if s.lce_stats.hits + s.lce_stats.fallbacks > 0 {
             Some(s.lce_stats.hit_rate())
+        } else {
+            None
+        };
+        let subplan_coverage = if s.total_subplans > 0 {
+            Some(s.covered_subplans as f64 / s.total_subplans as f64)
         } else {
             None
         };
@@ -483,19 +564,31 @@ fn build_report(
             fail: s.fail,
             timeout: s.timeout,
             train_secs: s.train_time.as_secs_f64(),
-            opt_secs: s.opt_time.as_secs_f64(),
-            exec_secs: s.exec_time.as_secs_f64(),
-            e2e_secs: e2e.as_secs_f64(),
+            opt_secs,
+            exec_secs,
+            e2e_secs,
+            opt_secs_min: opt_min,
+            opt_secs_max: opt_max,
+            exec_secs_min: exec_min,
+            exec_secs_max: exec_max,
+            e2e_secs_min: e2e_min,
+            e2e_secs_max: e2e_max,
             p50_exec_ms: percentile(&s.exec_times_ms, 0.50),
             p90_exec_ms: percentile(&s.exec_times_ms, 0.90),
             q50: percentile(&s.q_errors, 0.50),
             q90: percentile(&s.q_errors, 0.90),
             q95: percentile(&s.q_errors, 0.95),
             qmax: s.q_errors.last().copied(),
+            covered_subplans: s.covered_subplans,
+            total_subplans: s.total_subplans,
+            subplan_coverage,
             lce_hits: s.lce_stats.hits,
             lce_fallbacks: s.lce_stats.fallbacks,
             lce_passthroughs: s.lce_stats.passthroughs,
             lce_hit_rate: hit_rate,
+            unseen_tables: s.lce_stats.unseen_tables,
+            unseen_joins: s.lce_stats.unseen_joins,
+            unseen_predicates: s.lce_stats.unseen_predicates,
         });
     }
 
@@ -526,6 +619,30 @@ fn build_report(
         }
     }
 
+    let mut common_qkeys: Option<HashSet<(String, String)>> = None;
+    for (_, s) in summaries.iter() {
+        let keys: HashSet<(String, String)> = s.q_errors_by_key.keys().cloned().collect();
+        common_qkeys = Some(match common_qkeys {
+            None => keys,
+            Some(prev) => prev.intersection(&keys).cloned().collect(),
+        });
+    }
+    let common_qset = common_qkeys.unwrap_or_default();
+    let mut common_qerror = Vec::new();
+    if !common_qset.is_empty() {
+        for (strategy, s) in summaries.iter() {
+            let mut vals: Vec<f64> = common_qset.iter().map(|k| s.q_errors_by_key[k]).collect();
+            vals.sort_by(f64::total_cmp);
+            common_qerror.push(CommonQErrorReport {
+                strategy: strategy.label().to_string(),
+                q50: percentile(&vals, 0.50),
+                q90: percentile(&vals, 0.90),
+                q95: percentile(&vals, 0.95),
+                qmax: vals.last().copied(),
+            });
+        }
+    }
+
     LceBenchmarkReport {
         dataset: cfg.dataset.name().to_string(),
         query_count,
@@ -538,9 +655,12 @@ fn build_report(
         timeout_secs: cfg.timeout.as_secs(),
         data_dir: cfg.data_dir.display().to_string(),
         train_json_dir: cfg.train_json_dir.as_ref().map(|p| p.display().to_string()),
+        repeats,
         strategies: strategy_reports,
         common_ok_count: common_set.len(),
         common_ok,
+        common_qerror_count: common_qset.len(),
+        common_qerror,
     }
 }
 
@@ -587,153 +707,239 @@ pub async fn run_lce_benchmark(
         sample_meta.column_stats.len()
     );
 
-    let run_v1_default = cfg.strategies.contains(&BenchmarkStrategy::V1Default);
-    let run_learned = cfg.strategies.contains(&BenchmarkStrategy::MscnSampleBm)
-        || cfg.strategies.contains(&BenchmarkStrategy::Jgmp);
-    let need_telemetry = run_v1_default || (run_learned && cfg.train_json_dir.is_none());
-
-    let mut summaries: Vec<(BenchmarkStrategy, StrategySummary)> = Vec::new();
+    let dataset_constraints = match cfg.dataset {
+        BenchmarkDataset::Job => crate::setup::job_key_constraints(),
+        BenchmarkDataset::Tpch => crate::setup::tpch_key_constraints(),
+    };
+    let (dataset_pks, dataset_fks) = crate::setup::key_constraint_pairs(&dataset_constraints);
+    let mut reference = ReferenceSubplans::default();
     let mut cached_telemetry: HashMap<usize, RawQueryTelemetry> = HashMap::new();
     let all_indexed: Vec<(usize, &QuerySpec)> = queries.iter().enumerate().collect();
 
-    if need_telemetry {
+    // Always collect reference subplans & true labels once with V1 and dynamic filters disabled.
+    {
+        set_v1_light_mode(false);
+        clear_v1_light_cache();
         lce_global_state().set_estimator(None);
         set_use_lce(false);
         reset_lce_stats();
+        let base_resolver = TableNameResolver::from_session(&base_session).await;
         let base_runner = OptdRunner::new(base_session);
 
-        eprintln!("Phase 1: running v1_default across all queries to collect telemetry...");
-        let mut v1_summary = StrategySummary::default();
+        eprintln!("Phase 1: collecting reference labels with v1_default (dynamic filters off)...");
+        let mut ref_summary = StrategySummary::default();
         evaluate_queries(
             &base_runner,
+            &base_resolver,
             BenchmarkStrategy::V1Default,
             &all_indexed,
             cfg.timeout,
-            run_v1_default,
-            &mut v1_summary,
-            |idx, _, _, raw| {
+            false,
+            None,
+            &mut ref_summary,
+            |idx, q, _, raw| {
+                reference.insert_from_telemetry(&q.name, &raw);
                 cached_telemetry.insert(idx, raw);
             },
         )
         .await;
-        if run_v1_default {
-            summaries.push((BenchmarkStrategy::V1Default, v1_summary));
-        }
     }
 
-    for &strategy in &cfg.strategies {
-        if strategy == BenchmarkStrategy::V1Default {
-            continue;
+    let total_ref_subplans = reference.total_subplans();
+    let repeats = cfg.repeat.max(1);
+    let mut summary_map: HashMap<BenchmarkStrategy, StrategySummary> = cfg
+        .strategies
+        .iter()
+        .map(|&st| (st, StrategySummary::default()))
+        .collect();
+
+    for repeat_idx in 0..repeats {
+        let order = rotated_strategies(&cfg.strategies, repeat_idx);
+        if repeats > 1 {
+            eprintln!(
+                "Repeat {}/{repeats}: order={:?}",
+                repeat_idx + 1,
+                order.iter().map(|s| s.label()).collect::<Vec<_>>()
+            );
         }
-        eprintln!("Evaluating strategy: {}", strategy.label());
-        let mut summary = StrategySummary::default();
 
-        match strategy {
-            BenchmarkStrategy::V1Sketches => {
-                lce_global_state().set_estimator(None);
-                set_use_lce(false);
-                reset_lce_stats();
-                // Full-scan sketches materialize entire Parquet tables in memory.
-                let sketch_mem_mb = cfg.memory_limit_mb.max(8192);
-                let session = new_session(sketch_mem_mb)?;
-                register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
-                let runner = OptdRunner::with_full_scan_sketches(session);
-                evaluate_queries(
-                    &runner,
-                    strategy,
-                    &all_indexed,
-                    cfg.timeout,
-                    true,
-                    &mut summary,
-                    |_, _, _, _| {},
-                )
-                .await;
-            }
-            BenchmarkStrategy::MscnSampleBm | BenchmarkStrategy::Jgmp => {
-                reset_lce_stats();
-                let session = new_session(cfg.memory_limit_mb)?;
-                register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
-                let runner = OptdRunner::new(session);
+        for strategy in order {
+            eprintln!("Evaluating strategy: {}", strategy.label());
+            let mut summary = StrategySummary {
+                total_subplans: total_ref_subplans,
+                ..Default::default()
+            };
 
-                if let Some(ref train_dir) = cfg.train_json_dir {
-                    let est_cfg = lce::estimator::EstimatorConfig {
-                        train_dir: train_dir.clone(),
-                        val_dir: train_dir.clone(),
-                        random_split: true,
-                        train_samples: cfg.train_samples,
-                        val_samples: cfg.val_samples,
-                        epochs: cfg.epochs,
-                        batch_size: cfg.batch_size,
-                        lr: cfg.lr,
-                        model_type: match strategy {
-                            BenchmarkStrategy::MscnSampleBm => lce::model::ModelType::Mscn,
-                            BenchmarkStrategy::Jgmp => lce::model::ModelType::Jgmp,
-                            _ => unreachable!(),
-                        },
-                        jgmp_bitmap_size: 16,
-                        featurizer: lce::featurizer::FeaturizerConfig {
-                            sample_bitmap: matches!(strategy, BenchmarkStrategy::MscnSampleBm),
-                            sample_bitmap_num: 16,
-                            feat_onlyseen_preds: false,
-                            ..Default::default()
-                        },
-                        extra_tables: registered_tables.clone(),
-                        ..Default::default()
-                    };
-                    let t0 = Instant::now();
-                    let mut est = lce::estimator::CardinalityEstimator::train(est_cfg)?;
-                    est.set_check_experience(false);
-                    est.set_fallback_unseen(false);
-                    est.clear_cache();
-                    summary.train_time = t0.elapsed();
-                    eprintln!(
-                        "[{}] trained offline on {:?} in {:.2}s (fallback_unseen=false)",
-                        strategy.label(),
-                        train_dir,
-                        summary.train_time.as_secs_f64()
-                    );
-                    lce_global_state().set_estimator(Some(est));
-                    set_use_lce(true);
+            set_v1_light_mode(false);
+            clear_v1_light_cache();
+            lce_global_state().set_estimator(None);
+            set_use_lce(false);
+            reset_lce_stats();
 
+            match strategy {
+                BenchmarkStrategy::V1Default => {
+                    let session = new_session(cfg.memory_limit_mb)?;
+                    register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
+                    let resolver = TableNameResolver::from_session(&session).await;
+                    let runner = OptdRunner::new(session);
                     evaluate_queries(
                         &runner,
+                        &resolver,
                         strategy,
                         &all_indexed,
                         cfg.timeout,
                         true,
+                        Some(&reference),
+                        &mut summary,
+                        |_, _, _, _| {},
+                    )
+                    .await;
+                }
+                BenchmarkStrategy::V1Light => {
+                    set_v1_light_mode(true);
+                    let session = new_session(cfg.memory_limit_mb)?;
+                    register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
+                    let resolver = TableNameResolver::from_session(&session).await;
+                    let runner = OptdRunner::new(session);
+                    evaluate_queries(
+                        &runner,
+                        &resolver,
+                        strategy,
+                        &all_indexed,
+                        cfg.timeout,
+                        true,
+                        Some(&reference),
                         &mut summary,
                         |_, _, _, _| {},
                     )
                     .await;
                     summary.lce_stats = lce_stats();
-                } else {
-                    let kind = match strategy {
-                        BenchmarkStrategy::MscnSampleBm => LceModelKind::MscnSampleBm,
-                        BenchmarkStrategy::Jgmp => LceModelKind::Jgmp,
-                        _ => unreachable!(),
-                    };
+                    set_v1_light_mode(false);
+                    clear_v1_light_cache();
+                }
+                BenchmarkStrategy::V1Sketches => {
+                    // Full-scan sketches materialize entire Parquet tables in memory.
+                    let sketch_mem_mb = cfg.memory_limit_mb.max(8192);
+                    let session = new_session(sketch_mem_mb)?;
+                    register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
+                    let resolver = TableNameResolver::from_session(&session).await;
+                    let runner = OptdRunner::with_full_scan_sketches(session);
+                    evaluate_queries(
+                        &runner,
+                        &resolver,
+                        strategy,
+                        &all_indexed,
+                        cfg.timeout,
+                        true,
+                        Some(&reference),
+                        &mut summary,
+                        |_, _, _, _| {},
+                    )
+                    .await;
+                }
+                BenchmarkStrategy::MscnSampleBm | BenchmarkStrategy::Jgmp => {
+                    let session = new_session(cfg.memory_limit_mb)?;
+                    register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
+                    let resolver = TableNameResolver::from_session(&session).await;
+                    let runner = OptdRunner::new(session);
 
-                    for fold_id in 0..folds {
-                        let train_data: Vec<(&str, &RawQueryTelemetry)> = queries
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| fold_assignments[*i] != fold_id)
-                            .filter_map(|(i, q)| {
-                                cached_telemetry.get(&i).map(|r| (q.name.as_str(), r))
-                            })
-                            .collect();
-
-                        let mut trainer = OnlineLceTrainer::new(
-                            kind,
-                            registered_tables.clone(),
-                            Arc::clone(&sample_meta.sample_context),
-                            sample_meta.column_stats.clone(),
-                            100_000,
-                            10,
-                        )
-                        .with_table_row_counts(sample_meta.table_row_counts.clone());
+                    if let Some(ref train_dir) = cfg.train_json_dir {
+                        let est_cfg = lce::estimator::EstimatorConfig {
+                            train_dir: train_dir.clone(),
+                            val_dir: train_dir.clone(),
+                            random_split: true,
+                            train_samples: cfg.train_samples,
+                            val_samples: cfg.val_samples,
+                            epochs: cfg.epochs,
+                            batch_size: cfg.batch_size,
+                            lr: cfg.lr,
+                            model_type: match strategy {
+                                BenchmarkStrategy::MscnSampleBm => lce::model::ModelType::Mscn,
+                                BenchmarkStrategy::Jgmp => lce::model::ModelType::Jgmp,
+                                _ => unreachable!(),
+                            },
+                            jgmp_bitmap_size: 16,
+                            featurizer: lce::featurizer::FeaturizerConfig {
+                                sample_bitmap: matches!(strategy, BenchmarkStrategy::MscnSampleBm),
+                                sample_bitmap_num: 16,
+                                feat_onlyseen_preds: false,
+                                ..Default::default()
+                            },
+                            extra_tables: registered_tables.clone(),
+                            ..Default::default()
+                        };
                         let t0 = Instant::now();
-                        if !train_data.is_empty() {
+                        let mut est = lce::estimator::CardinalityEstimator::train(est_cfg)?;
+                        install_session_metadata(&mut est, strategy, &sample_meta);
+                        est.set_jgmp_constraints(&dataset_pks, &dataset_fks);
+                        est.set_check_experience(false);
+                        est.set_fallback_unseen(false);
+                        est.clear_cache();
+                        summary.train_time = t0.elapsed();
+                        eprintln!(
+                            "[{}] trained offline on {:?} in {:.2}s (fallback_unseen=false)",
+                            strategy.label(),
+                            train_dir,
+                            summary.train_time.as_secs_f64()
+                        );
+                        lce_global_state().set_estimator(Some(est));
+                        set_use_lce(true);
+
+                        evaluate_queries(
+                            &runner,
+                            &resolver,
+                            strategy,
+                            &all_indexed,
+                            cfg.timeout,
+                            true,
+                            Some(&reference),
+                            &mut summary,
+                            |_, _, _, _| {},
+                        )
+                        .await;
+                        summary.lce_stats = lce_stats();
+                    } else {
+                        let kind = match strategy {
+                            BenchmarkStrategy::MscnSampleBm => LceModelKind::MscnSampleBm,
+                            BenchmarkStrategy::Jgmp => LceModelKind::Jgmp,
+                            _ => unreachable!(),
+                        };
+
+                        for fold_id in 0..folds {
+                            // Never reuse the previous fold's model if this fold fails.
+                            lce_global_state().set_estimator(None);
+
+                            let train_data: Vec<(&str, &RawQueryTelemetry)> = queries
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| fold_assignments[*i] != fold_id)
+                                .filter_map(|(i, q)| {
+                                    cached_telemetry.get(&i).map(|r| (q.name.as_str(), r))
+                                })
+                                .collect();
+
+                            if train_data.is_empty() {
+                                lce_global_state().set_estimator(None);
+                                set_use_lce(false);
+                                return Err(format!(
+                                    "[{} fold {fold_id}] training failed: no training telemetry available",
+                                    strategy.label()
+                                )
+                                .into());
+                            }
+
+                            let mut trainer = OnlineLceTrainer::new(
+                                kind,
+                                registered_tables.clone(),
+                                Arc::clone(&sample_meta.sample_context),
+                                sample_meta.column_stats.clone(),
+                                100_000,
+                                10,
+                            )
+                            .with_table_row_counts(sample_meta.table_row_counts.clone())
+                            .with_constraints(dataset_pks.clone(), dataset_fks.clone())
+                            .with_table_name_resolver(resolver.clone());
+                            let t0 = Instant::now();
                             match trainer.train_on_telemetry(
                                 &train_data,
                                 cfg.epochs,
@@ -752,58 +958,78 @@ pub async fn run_lce_benchmark(
                                     );
                                 }
                                 Err(e) => {
-                                    eprintln!(
+                                    lce_global_state().set_estimator(None);
+                                    set_use_lce(false);
+                                    return Err(format!(
                                         "[{} fold {fold_id}] training failed: {e}",
                                         strategy.label()
-                                    );
+                                    )
+                                    .into());
                                 }
                             }
+                            summary.train_time += t0.elapsed();
+
+                            let test_queries: Vec<(usize, &QuerySpec)> = queries
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, _)| fold_assignments[*i] == fold_id)
+                                .collect();
+
+                            let online = cfg.online;
+                            let online_epochs = (cfg.epochs / 4).max(5);
+                            let lr = cfg.lr;
+                            let batch_size = cfg.batch_size;
+                            evaluate_queries(
+                                &runner,
+                                &resolver,
+                                strategy,
+                                &test_queries,
+                                cfg.timeout,
+                                true,
+                                Some(&reference),
+                                &mut summary,
+                                |_, q, exec, _| {
+                                    if online {
+                                        let _ = trainer.ingest_plan_and_maybe_retrain(
+                                            &exec.physical_plan,
+                                            &q.name,
+                                            exec.row_count,
+                                            online_epochs,
+                                            lr,
+                                            batch_size,
+                                        );
+                                    }
+                                },
+                            )
+                            .await;
                         }
-                        summary.train_time += t0.elapsed();
-
-                        let test_queries: Vec<(usize, &QuerySpec)> = queries
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| fold_assignments[*i] == fold_id)
-                            .collect();
-
-                        let online = cfg.online;
-                        let online_epochs = (cfg.epochs / 4).max(5);
-                        let lr = cfg.lr;
-                        let batch_size = cfg.batch_size;
-                        evaluate_queries(
-                            &runner,
-                            strategy,
-                            &test_queries,
-                            cfg.timeout,
-                            true,
-                            &mut summary,
-                            |_, q, exec, _| {
-                                if online {
-                                    let _ = trainer.ingest_plan_and_maybe_retrain(
-                                        &exec.physical_plan,
-                                        &q.name,
-                                        exec.row_count,
-                                        online_epochs,
-                                        lr,
-                                        batch_size,
-                                    );
-                                }
-                            },
-                        )
-                        .await;
+                        summary.lce_stats = lce_stats();
                     }
-                    summary.lce_stats = lce_stats();
                 }
             }
-            BenchmarkStrategy::V1Default => unreachable!(),
-        }
 
-        lce_global_state().set_estimator(None);
-        set_use_lce(false);
-        summaries.push((strategy, summary));
+            lce_global_state().set_estimator(None);
+            set_use_lce(false);
+            set_v1_light_mode(false);
+
+            let timing = RepeatTiming {
+                opt_secs: summary.opt_time.as_secs_f64(),
+                exec_secs: summary.exec_time.as_secs_f64(),
+                e2e_secs: (summary.opt_time + summary.exec_time).as_secs_f64(),
+            };
+            let entry = summary_map.entry(strategy).or_default();
+            let mut prev_timings = std::mem::take(&mut entry.repeat_timings);
+            prev_timings.push(timing);
+            *entry = summary;
+            entry.repeat_timings = prev_timings;
+        }
     }
 
+    let mut summaries: Vec<(BenchmarkStrategy, StrategySummary)> = cfg
+        .strategies
+        .iter()
+        .filter_map(|st| summary_map.remove(st).map(|s| (*st, s)))
+        .collect();
     let report = build_report(cfg, queries.len(), &mut summaries);
     Ok(LceBenchmarkResult { report, summaries })
 }
@@ -879,14 +1105,55 @@ pub fn print_summary(result: &LceBenchmarkResult) {
             s.qmax.unwrap_or(f64::NAN),
             hit_pct,
         );
-        if s.lce_hits + s.lce_fallbacks + s.lce_passthroughs > 0 {
+        if s.lce_hits + s.lce_fallbacks + s.lce_passthroughs > 0 || s.total_subplans > 0 {
             eprintln!(
-                "  [{}] LCE stats: hits={} fallbacks={} passthroughs={} hit_rate={:.1}%",
+                "  [{}] coverage={}/{} ({:.1}%) LCE stats: hits={} fallbacks={} passthroughs={} hit_rate={:.1}% unseen(t={}, j={}, p={})",
                 s.strategy,
+                s.covered_subplans,
+                s.total_subplans,
+                s.subplan_coverage.unwrap_or(0.0) * 100.0,
                 s.lce_hits,
                 s.lce_fallbacks,
                 s.lce_passthroughs,
-                s.lce_hit_rate.unwrap_or(0.0) * 100.0
+                s.lce_hit_rate.unwrap_or(0.0) * 100.0,
+                s.unseen_tables,
+                s.unseen_joins,
+                s.unseen_predicates,
+            );
+        }
+        if result.report.repeats > 1
+            && let (Some(omin), Some(omax), Some(emin), Some(emax)) = (
+                s.opt_secs_min,
+                s.opt_secs_max,
+                s.exec_secs_min,
+                s.exec_secs_max,
+            )
+        {
+            eprintln!(
+                "  [{}] {} repeats spread: opt=[{omin:.2}s, {omax:.2}s] exec=[{emin:.2}s, {emax:.2}s]",
+                s.strategy, result.report.repeats
+            );
+        }
+    }
+
+    if result.report.common_qerror_count > 0 {
+        println!(
+            "\nCommon-covered Q-error subset ({} subplans covered by all strategies):",
+            result.report.common_qerror_count
+        );
+        println!(
+            "{:<15} | {:>8} | {:>8} | {:>8} | {:>10}",
+            "Strategy", "Q50", "Q90", "Q95", "Qmax"
+        );
+        println!("{}", "-".repeat(60));
+        for c in &result.report.common_qerror {
+            println!(
+                "{:<15} | {:>8.2} | {:>8.2} | {:>8.2} | {:>10.2}",
+                c.strategy,
+                c.q50.unwrap_or(f64::NAN),
+                c.q90.unwrap_or(f64::NAN),
+                c.q95.unwrap_or(f64::NAN),
+                c.qmax.unwrap_or(f64::NAN),
             );
         }
     }
@@ -1031,6 +1298,7 @@ pub async fn train_and_save_dataset_models(
         lce_global_state().set_estimator(None);
         set_use_lce(false);
         reset_lce_stats();
+        let resolver = TableNameResolver::from_session(&session).await;
         let runner = OptdRunner::new(session);
         let all_indexed: Vec<(usize, &QuerySpec)> = queries.iter().enumerate().collect();
         eprintln!(
@@ -1042,10 +1310,12 @@ pub async fn train_and_save_dataset_models(
         let mut dummy_summary = StrategySummary::default();
         evaluate_queries(
             &runner,
+            &resolver,
             BenchmarkStrategy::V1Default,
             &all_indexed,
             cfg.timeout,
             true,
+            None,
             &mut dummy_summary,
             |idx, _, _, raw| {
                 cached_telemetry.insert(idx, raw);
@@ -1102,12 +1372,14 @@ pub async fn train_and_save_dataset_models(
                 ..Default::default()
             };
             let mut est = lce::estimator::CardinalityEstimator::train(est_cfg)?;
-            est.set_sample_context(Arc::clone(&sample_meta.sample_context));
-            if matches!(strategy, BenchmarkStrategy::Jgmp)
-                && !sample_meta.table_row_counts.is_empty()
-            {
-                est.set_jgmp_table_row_counts(sample_meta.table_row_counts.clone());
-            }
+            install_session_metadata(&mut est, strategy, &sample_meta);
+            let dataset_constraints = match cfg.dataset {
+                BenchmarkDataset::Job => crate::setup::job_key_constraints(),
+                BenchmarkDataset::Tpch => crate::setup::tpch_key_constraints(),
+            };
+            let (dataset_pks, dataset_fks) =
+                crate::setup::key_constraint_pairs(&dataset_constraints);
+            est.set_jgmp_constraints(&dataset_pks, &dataset_fks);
             est.set_check_experience(false);
             est.set_fallback_unseen(false);
             est.clear_cache();
@@ -1126,6 +1398,12 @@ pub async fn train_and_save_dataset_models(
                 .collect();
             let count = train_data.len();
 
+            let dataset_constraints = match cfg.dataset {
+                BenchmarkDataset::Job => crate::setup::job_key_constraints(),
+                BenchmarkDataset::Tpch => crate::setup::tpch_key_constraints(),
+            };
+            let (dataset_pks, dataset_fks) =
+                crate::setup::key_constraint_pairs(&dataset_constraints);
             let mut trainer = OnlineLceTrainer::new(
                 kind,
                 registered_tables.clone(),
@@ -1134,7 +1412,8 @@ pub async fn train_and_save_dataset_models(
                 100_000,
                 10,
             )
-            .with_table_row_counts(sample_meta.table_row_counts.clone());
+            .with_table_row_counts(sample_meta.table_row_counts.clone())
+            .with_constraints(dataset_pks, dataset_fks);
             let metrics =
                 trainer.train_on_telemetry(&train_data, cfg.epochs, cfg.lr, cfg.batch_size)?;
             trainer.save_estimator(&save_path)?;
@@ -1197,6 +1476,7 @@ pub async fn train_and_save_job_model(
         train_json_dir: None,
         train_samples: 30_000,
         val_samples: 5_000,
+        repeat: 1,
     };
     let mut artifacts = train_and_save_dataset_models(&cfg, output_path.as_ref()).await?;
     artifacts
@@ -1209,10 +1489,7 @@ mod tests {
     use super::*;
     use crate::telemetry::SubtreeTelemetry;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
-    use optd_core::{
-        Catalog, ColumnData, MemoryCatalog, OperatorData, QueryContext, Scan, TableRef,
-        TableStatistics,
-    };
+    use lce::estimator::SubplanQuery;
 
     fn dummy_specs(names: &[&str]) -> Vec<QuerySpec> {
         names
@@ -1257,17 +1534,39 @@ mod tests {
 
     #[test]
     fn parse_strategies_dedups_and_rejects_unknown() {
-        let parsed = parse_strategies("v1_default, jgmp, v1_default, mscn_sample_bm").unwrap();
+        let parsed =
+            parse_strategies("v1_default, v1_light, jgmp, v1_default, mscn_sample_bm").unwrap();
         assert_eq!(
             parsed,
             vec![
                 BenchmarkStrategy::V1Default,
+                BenchmarkStrategy::V1Light,
                 BenchmarkStrategy::Jgmp,
                 BenchmarkStrategy::MscnSampleBm,
             ]
         );
         assert!(parse_strategies("").is_err());
         assert!(parse_strategies("v1_default,bogus").is_err());
+    }
+
+    #[test]
+    fn rotated_strategies_and_spread_helpers() {
+        let strats = [
+            BenchmarkStrategy::V1Default,
+            BenchmarkStrategy::V1Light,
+            BenchmarkStrategy::Jgmp,
+        ];
+        assert_eq!(
+            rotated_strategies(&strats, 1),
+            vec![
+                BenchmarkStrategy::V1Light,
+                BenchmarkStrategy::Jgmp,
+                BenchmarkStrategy::V1Default,
+            ]
+        );
+        let (med, min, max) = median_and_spread(&[3.0, 1.0, 2.0]);
+        assert!((med - 2.0).abs() < 1e-9);
+        assert_eq!((min, max), (Some(1.0), Some(3.0)));
     }
 
     #[test]
@@ -1288,51 +1587,46 @@ mod tests {
     }
 
     #[test]
-    fn compute_subtree_q_errors_matches_v1_scan_estimate() {
-        let mut ctx = QueryContext::new();
-        let col = ColumnData::with_qualifier("id", DataType::Int64, "users").add(&mut ctx);
-        let scan = OperatorData::Scan(Scan {
-            execution: optd_core::Execution::Logical,
-            table: TableRef::bare("users"),
-            columns: vec![col],
-        })
-        .add(&mut ctx);
-        ctx.set_root(scan);
-
-        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        catalog
-            .create_table(TableRef::bare("users"), schema, None)
-            .unwrap();
-        catalog
-            .set_table_statistics(
-                TableRef::bare("users"),
-                TableStatistics {
-                    row_count: Some(200),
-                    size_bytes: None,
-                    column_statistics: Default::default(),
-                    constraints: Default::default(),
-                },
-            )
-            .unwrap();
-        let planned = PlannedQuery::new(ctx, catalog);
+    fn score_recorded_estimates_uses_shared_reference_set_and_reports_coverage() {
+        let mut refs = ReferenceSubplans::default();
         let raw = RawQueryTelemetry {
-            subtrees: vec![SubtreeTelemetry {
-                tables: vec!["users".into()],
-                joins: vec![],
-                predicates: vec![],
-                actual_rows: 100.0,
-            }],
+            subtrees: vec![
+                SubtreeTelemetry {
+                    tables: vec!["users".into()],
+                    joins: vec![],
+                    predicates: vec![],
+                    actual_rows: 100.0,
+                },
+                SubtreeTelemetry {
+                    tables: vec!["orders".into()],
+                    joins: vec![],
+                    predicates: vec![],
+                    actual_rows: 500.0,
+                },
+            ],
             plan_has_limit: false,
         };
+        refs.insert_from_telemetry("q1", &raw);
+        let q1_refs = &refs.per_query["q1"];
+        assert_eq!(refs.total_subplans(), 2);
 
-        let errs = compute_subtree_q_errors(BenchmarkStrategy::V1Default, &planned, &raw);
-        assert_eq!(errs.len(), 1);
-        assert!(
-            (errs[0] - 2.0).abs() < 1e-6,
-            "expected q-error 2.0, got {:?}",
-            errs
-        );
+        let (users_sig, _) = canonical_resolved_signature(&["users".into()], &[], &[]);
+        let (orders_sig, _) = canonical_resolved_signature(&["orders".into()], &[], &[]);
+
+        let mut rec_a = HashMap::new();
+        rec_a.insert(users_sig.clone(), 200.0);
+        rec_a.insert(orders_sig.clone(), 250.0);
+        let (errs_a, map_a) = score_recorded_estimates(q1_refs, &rec_a);
+        assert_eq!(errs_a.len(), 2);
+        assert!((map_a[&users_sig] - 2.0).abs() < 1e-6);
+        assert!((map_a[&orders_sig] - 2.0).abs() < 1e-6);
+
+        let mut rec_b = HashMap::new();
+        rec_b.insert(users_sig.clone(), 50.0);
+        let (errs_b, map_b) = score_recorded_estimates(q1_refs, &rec_b);
+        assert_eq!(errs_b.len(), 1, "missing subplan must remain uncovered");
+        assert!((map_b[&users_sig] - 2.0).abs() < 1e-6);
+        assert!(!map_b.contains_key(&orders_sig));
     }
 
     #[test]
@@ -1350,6 +1644,7 @@ mod tests {
             timeout_secs: 60,
             data_dir: "data/imdb".into(),
             train_json_dir: None,
+            repeats: 1,
             strategies: vec![StrategyReport {
                 strategy: "jgmp".into(),
                 ok: 113,
@@ -1359,16 +1654,28 @@ mod tests {
                 opt_secs: 75.0,
                 exec_secs: 14.0,
                 e2e_secs: 89.0,
+                opt_secs_min: Some(75.0),
+                opt_secs_max: Some(75.0),
+                exec_secs_min: Some(14.0),
+                exec_secs_max: Some(14.0),
+                e2e_secs_min: Some(89.0),
+                e2e_secs_max: Some(89.0),
                 p50_exec_ms: Some(115.0),
                 p90_exec_ms: Some(220.0),
                 q50: Some(2.8),
                 q90: Some(93.0),
                 q95: Some(364.0),
                 qmax: Some(1000.0),
+                covered_subplans: 100,
+                total_subplans: 100,
+                subplan_coverage: Some(1.0),
                 lce_hits: 100,
                 lce_fallbacks: 0,
                 lce_passthroughs: 0,
                 lce_hit_rate: Some(1.0),
+                unseen_tables: 0,
+                unseen_joins: 0,
+                unseen_predicates: 0,
             }],
             common_ok_count: 113,
             common_ok: vec![CommonOkReport {
@@ -1377,6 +1684,8 @@ mod tests {
                 exec_secs: 14.0,
                 e2e_secs: 89.0,
             }],
+            common_qerror_count: 0,
+            common_qerror: vec![],
         };
         let path = write_report(&report, tmp.path()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
@@ -1504,6 +1813,7 @@ mod tests {
             train_json_dir: None,
             train_samples: 100,
             val_samples: 100,
+            repeat: 1,
         };
 
         let artifacts = train_and_save_dataset_models(&cfg, &out_dir).await.unwrap();
@@ -1522,5 +1832,74 @@ mod tests {
             let est = loaded.estimate_one(&probe).unwrap();
             assert!(est.is_finite() && est >= 1.0, "bad estimate {est}");
         }
+    }
+
+    #[tokio::test]
+    async fn run_lce_benchmark_fails_fast_when_fold_has_no_training_telemetry() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::dataframe::DataFrameWriteOptions;
+        use datafusion::datasource::MemTable;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let session = SessionContext::new();
+        for tbl in TPCH_TABLES {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
+                    .unwrap();
+            let mem = MemTable::try_new(schema, vec![vec![batch]]).unwrap();
+            session.register_table(*tbl, Arc::new(mem)).unwrap();
+            session
+                .table(*tbl)
+                .await
+                .unwrap()
+                .write_parquet(
+                    data_dir.join(format!("{tbl}.parquet")).to_str().unwrap(),
+                    DataFrameWriteOptions::new(),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Only 1 query with 2 folds means fold 0 has 0 training queries -> must fail fast.
+        // Also ensure LIMIT 1 produces no complete telemetry anyway.
+        let sql_path = tmp.path().join("q1.sql");
+        fs::write(&sql_path, "SELECT k FROM lineitem LIMIT 1").unwrap();
+
+        let cfg = LceBenchmarkConfig {
+            dataset: BenchmarkDataset::Tpch,
+            data_dir,
+            query_path: sql_path,
+            folds: 2,
+            split: SplitMode::Grouped,
+            epochs: 1,
+            limit: None,
+            timeout: Duration::from_secs(30),
+            memory_limit_mb: 512,
+            sample_rows: 100,
+            online: false,
+            lr: 0.001,
+            batch_size: 4,
+            strategies: vec![BenchmarkStrategy::MscnSampleBm],
+            train_json_dir: None,
+            train_samples: 100,
+            val_samples: 100,
+            repeat: 1,
+        };
+
+        let res = run_lce_benchmark(&cfg).await;
+        assert!(
+            res.is_err(),
+            "expected fold with empty training data to fail fast"
+        );
+        assert!(
+            lce_global_state().estimator().is_none(),
+            "global estimator must be cleared on fold failure"
+        );
     }
 }

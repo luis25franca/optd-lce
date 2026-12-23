@@ -100,9 +100,16 @@ struct Args {
     #[arg(long, default_value_t = 32)]
     batch_size: usize,
 
-    /// Comma-separated list of strategies to evaluate (`v1_default,v1_sketches,mscn_sample_bm,jgmp`).
-    #[arg(long, default_value = "v1_default,v1_sketches,mscn_sample_bm,jgmp")]
+    /// Comma-separated list of strategies to evaluate (`v1_default,v1_light,v1_sketches,mscn_sample_bm,jgmp`).
+    #[arg(
+        long,
+        default_value = "v1_default,v1_light,v1_sketches,mscn_sample_bm,jgmp"
+    )]
     strategies: String,
+
+    /// Number of repeated runs with rotated strategy order (reports median and min-max spread).
+    #[arg(long, default_value_t = 1)]
+    repeat: usize,
 
     /// Optional directory of QueryRep `.json` files (e.g. `queries_json/joblight_train`)
     /// to train models offline once and evaluate on all benchmark queries.
@@ -169,6 +176,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         train_json_dir: args.train_json_dir,
         train_samples: args.train_samples,
         val_samples: args.val_samples,
+        repeat: args.repeat.max(1),
     };
 
     if let Some(ref save_path) = args.train_and_save {
