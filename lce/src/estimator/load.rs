@@ -8,9 +8,9 @@ use crate::model::{AnyModel, ModelConfig, ModelType};
 
 use super::CardinalityEstimator;
 use super::config::{
-    BitmapType, Checkpoint, EstimatorConfig, LossType, SubplanQuery, default_device,
-    default_enable_cache, default_flow_mse_weight, default_flow_weight, default_loss_type,
-    default_selfsupervised_factor,
+    BitmapType, CHECKPOINT_FORMAT_VERSION, Checkpoint, EstimatorConfig, LossType, SubplanQuery,
+    default_device, default_enable_cache, default_flow_mse_weight, default_flow_weight,
+    default_loss_type, default_selfsupervised_factor,
 };
 
 fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: BitmapType) {
@@ -37,6 +37,13 @@ fn load_cold_start_graph_state(
     if path.exists() {
         let content = std::fs::read_to_string(path)?;
         let ckpt: Checkpoint = serde_json::from_str(&content)?;
+        if ckpt.format_version != CHECKPOINT_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported checkpoint format version {} (expected {CHECKPOINT_FORMAT_VERSION}); please retrain the checkpoint",
+                ckpt.format_version
+            )
+            .into());
+        }
         let mut jf = ckpt
             .jgmp_featurizer
             .unwrap_or_else(|| JgmpFeaturizer::new(bitmap_size));
@@ -128,6 +135,7 @@ impl CardinalityEstimator {
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Box<dyn std::error::Error>> {
         let weights = self.model.collect_weights();
         let ckpt = Checkpoint {
+            format_version: CHECKPOINT_FORMAT_VERSION,
             model_cfg: self.model_cfg.clone(),
             featurizer: self.featurizer.to_state(),
             featurizer_cfg: Some(self.featurizer.cfg.clone()),
@@ -161,6 +169,13 @@ impl CardinalityEstimator {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let content = std::fs::read_to_string(path)?;
         let ckpt: Checkpoint = serde_json::from_str(&content)?;
+        if ckpt.format_version != CHECKPOINT_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported checkpoint format version {} (expected {CHECKPOINT_FORMAT_VERSION}); please retrain the checkpoint",
+                ckpt.format_version
+            )
+            .into());
+        }
         let mut feat_cfg = if let Some(saved_cfg) = ckpt.featurizer_cfg {
             let mut cfg = saved_cfg;
             if bitmap_type != BitmapType::None {
@@ -229,7 +244,7 @@ impl CardinalityEstimator {
                         estimator
                             .jgmp_featurizer
                             .as_ref()
-                            .and_then(|jf| jf.id_to_table.first().cloned())
+                            .and_then(|jf| jf.id_to_table.get(1).cloned())
                     })
         {
             let dummy_query = SubplanQuery {
@@ -702,6 +717,72 @@ mod tests {
         assert!(
             (pred_before - pred_after).abs() < 1e-4,
             "Prediction mismatch after checkpoint reload: before={pred_before}, after={pred_after}"
+        );
+    }
+
+    #[test]
+    fn test_checkpoint_rejects_old_format_version() {
+        let mut feat = Featurizer::new_with_sample_context(FeaturizerConfig::default(), None);
+        feat.tables.insert("title".to_string());
+        feat.init_feature_mapping();
+        let est = CardinalityEstimator::new_cold_start_from_featurizer(feat, Some(16), Some(1));
+
+        let tmp = std::env::temp_dir().join("optd_ckpt_old_version_test.json");
+        est.save(&tmp).expect("save checkpoint");
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&tmp).unwrap()).unwrap();
+        v["format_version"] = serde_json::json!(1);
+        std::fs::write(&tmp, serde_json::to_string(&v).unwrap()).unwrap();
+
+        let err = match CardinalityEstimator::load_checkpoint(&tmp) {
+            Ok(_) => panic!("expected old checkpoint version to be rejected"),
+            Err(e) => e,
+        };
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            err.to_string()
+                .contains("unsupported checkpoint format version 1"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_jgmp_unseen_fallback_and_counters() {
+        let mut est = CardinalityEstimator::new_cold_start_jgmp_from_schema(
+            &["orders".to_string(), "customers".to_string()],
+            &["orders.cust_id = customers.id".to_string()],
+            4,
+        );
+        let unseen_q = SubplanQuery {
+            query_name: None,
+            tables: vec!["mystery_table".to_string()],
+            predicates: vec![],
+            joins: vec![],
+        };
+
+        // Fallback enabled -> returns Err and increments unseen counter.
+        let before = super::super::unseen_stats();
+        est.set_fallback_unseen(true);
+        assert!(
+            est.estimate_one(&unseen_q).is_err(),
+            "JGMP must fall back on unseen table when fallback_unseen=true"
+        );
+        let after_fb = super::super::unseen_stats();
+        assert!(
+            after_fb.tables > before.tables,
+            "expected unseen_tables counter to increase with fallback=true: {before:?} -> {after_fb:?}"
+        );
+
+        // Fallback disabled -> succeeds using UNKNOWN_ID and still increments unseen counter.
+        est.set_fallback_unseen(false);
+        let pred = est
+            .estimate_one(&unseen_q)
+            .expect("JGMP should succeed when fallback_unseen=false");
+        assert!(pred.is_finite() && pred >= 1.0);
+        let after_no_fb = super::super::unseen_stats();
+        assert!(
+            after_no_fb.tables > after_fb.tables,
+            "expected unseen_tables counter to increase with fallback=false: {after_fb:?} -> {after_no_fb:?}"
         );
     }
 }

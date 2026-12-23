@@ -58,10 +58,54 @@ use crate::jgmp_featurizer::JgmpFeaturizer;
 use crate::model::{AnyModel, ModelConfig};
 
 pub use config::{
-    BitmapType, EstimatorConfig, EstimatorPredicate, EstimatorValue, EvalMetrics, LossType,
-    SubplanQuery, canonical_cache_key, canonical_join, canonical_predicate, default_device,
+    BitmapType, CHECKPOINT_FORMAT_VERSION, EstimatorConfig, EstimatorPredicate, EstimatorValue,
+    EvalMetrics, LossType, SubplanQuery, canonical_cache_key, canonical_join, canonical_predicate,
+    default_device,
 };
 pub use train::{compute_mse_loss, compute_mse_loss_weighted};
+
+/// Counts of unseen table, join, and predicate features encountered during inference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnseenStats {
+    pub tables: u64,
+    pub joins: u64,
+    pub predicates: u64,
+}
+
+static UNSEEN_TABLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNSEEN_JOINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static UNSEEN_PREDICATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn record_unseen_stats(tables: u64, joins: u64, predicates: u64) {
+    use std::sync::atomic::Ordering;
+    if tables > 0 {
+        UNSEEN_TABLES.fetch_add(tables, Ordering::Relaxed);
+    }
+    if joins > 0 {
+        UNSEEN_JOINS.fetch_add(joins, Ordering::Relaxed);
+    }
+    if predicates > 0 {
+        UNSEEN_PREDICATES.fetch_add(predicates, Ordering::Relaxed);
+    }
+}
+
+/// Returns cumulative unseen-feature counts observed across inference calls.
+pub fn unseen_stats() -> UnseenStats {
+    use std::sync::atomic::Ordering;
+    UnseenStats {
+        tables: UNSEEN_TABLES.load(Ordering::Relaxed),
+        joins: UNSEEN_JOINS.load(Ordering::Relaxed),
+        predicates: UNSEEN_PREDICATES.load(Ordering::Relaxed),
+    }
+}
+
+/// Resets cumulative unseen-feature counters to zero.
+pub fn reset_unseen_stats() {
+    use std::sync::atomic::Ordering;
+    UNSEEN_TABLES.store(0, Ordering::Relaxed);
+    UNSEEN_JOINS.store(0, Ordering::Relaxed);
+    UNSEEN_PREDICATES.store(0, Ordering::Relaxed);
+}
 
 /// A trained MSCN or JGMP cardinality estimator.
 /// Integrate into a query optimizer by calling [`estimate`](CardinalityEstimator::estimate)

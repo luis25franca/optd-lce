@@ -45,6 +45,9 @@ pub struct LceStats {
     pub hits: u64,
     pub fallbacks: u64,
     pub passthroughs: u64,
+    pub unseen_tables: u64,
+    pub unseen_joins: u64,
+    pub unseen_predicates: u64,
 }
 
 impl LceStats {
@@ -61,10 +64,14 @@ impl LceStats {
 
 /// Returns the current LCE instrumentation counters.
 pub fn lce_stats() -> LceStats {
+    let unseen = lce::estimator::unseen_stats();
     LceStats {
         hits: LCE_HITS.load(Ordering::Relaxed),
         fallbacks: LCE_FALLBACKS.load(Ordering::Relaxed),
         passthroughs: LCE_PASSTHROUGHS.load(Ordering::Relaxed),
+        unseen_tables: unseen.tables,
+        unseen_joins: unseen.joins,
+        unseen_predicates: unseen.predicates,
     }
 }
 
@@ -73,6 +80,7 @@ pub fn reset_lce_stats() {
     LCE_HITS.store(0, Ordering::Relaxed);
     LCE_FALLBACKS.store(0, Ordering::Relaxed);
     LCE_PASSTHROUGHS.store(0, Ordering::Relaxed);
+    lce::estimator::reset_unseen_stats();
 }
 
 /// Sets whether learned cardinality estimation (MSCN / JGMP) is enabled in-process.

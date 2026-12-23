@@ -19,6 +19,12 @@ use crate::sample_evaluator::{SampleContext, find_and_load_samples};
 /// Default bitmap dimension (number of rows evaluated from each table sample).
 pub const DEFAULT_BITMAP_SIZE: usize = 16;
 
+/// Reserved ID for unseen tables and joins so real IDs start at 1.
+pub const UNKNOWN_ID: usize = 0;
+
+/// Sentinel name stored at index [`UNKNOWN_ID`] in `id_to_table` and `id_to_join`.
+pub const UNKNOWN_NAME: &str = "__unknown__";
+
 /// Known table schema for JOB workload.
 pub const JOB_TABLES: &[&str] = &[
     "aka_name",
@@ -174,7 +180,7 @@ impl Default for JgmpFeaturizer {
 impl JgmpFeaturizer {
     pub fn new(bitmap_size: usize) -> Self {
         let mut table_to_id = HashMap::new();
-        let mut id_to_table = Vec::new();
+        let mut id_to_table = vec![UNKNOWN_NAME.to_string()];
         for &t in JOB_TABLES.iter().chain(TPCH_TABLES.iter()) {
             if !table_to_id.contains_key(t) {
                 let id = id_to_table.len();
@@ -189,7 +195,7 @@ impl JgmpFeaturizer {
             table_to_id,
             id_to_table,
             join_to_id: HashMap::new(),
-            id_to_join: Vec::new(),
+            id_to_join: vec![UNKNOWN_NAME.to_string()],
             alias_to_table: HashMap::new(),
             bitmap_size,
             min_val: 0.0,
@@ -209,9 +215,9 @@ impl JgmpFeaturizer {
     pub fn new_empty(bitmap_size: usize) -> Self {
         Self {
             table_to_id: HashMap::new(),
-            id_to_table: Vec::new(),
+            id_to_table: vec![UNKNOWN_NAME.to_string()],
             join_to_id: HashMap::new(),
-            id_to_join: Vec::new(),
+            id_to_join: vec![UNKNOWN_NAME.to_string()],
             alias_to_table: HashMap::new(),
             bitmap_size,
             min_val: 0.0,
@@ -241,11 +247,31 @@ impl JgmpFeaturizer {
     }
 
     pub fn num_tables(&self) -> usize {
-        self.id_to_table.len()
+        self.id_to_table.len().max(1)
     }
 
     pub fn num_joins(&self) -> usize {
         self.id_to_join.len().max(1)
+    }
+
+    /// Count how many table references and join conditions in a subplan are absent
+    /// from the featurizer's registered vocabulary.
+    pub fn count_unseen(&self, tables: &[String], joins: &[String]) -> (u64, u64) {
+        let mut unseen_tables = 0u64;
+        for alias in tables {
+            let table_name = self.resolve_alias(alias);
+            if !self.table_to_id.contains_key(table_name) {
+                unseen_tables += 1;
+            }
+        }
+        let mut unseen_joins = 0u64;
+        for join_str in joins {
+            let canon = self.canonicalize_join(join_str);
+            if !self.join_to_id.contains_key(&canon) {
+                unseen_joins += 1;
+            }
+        }
+        (unseen_tables, unseen_joins)
     }
 
     /// Return the base row count for `table`, preferring configured `table_row_counts`
@@ -587,7 +613,11 @@ impl JgmpFeaturizer {
         // 1. Build Nodes
         for (idx, alias) in tables.iter().enumerate() {
             let table_name = self.resolve_alias(alias);
-            let table_id = self.table_to_id.get(table_name).copied().unwrap_or(0);
+            let table_id = self
+                .table_to_id
+                .get(table_name)
+                .copied()
+                .unwrap_or(UNKNOWN_ID);
             let local_preds = self.extract_local_predicates(tables, alias, predicates);
 
             let mut pred_parts: Vec<String> = local_preds
@@ -692,7 +722,7 @@ impl JgmpFeaturizer {
 
         for join_str in joins {
             let canon = self.canonicalize_join(join_str);
-            let join_id = self.join_to_id.get(&canon).copied().unwrap_or(0);
+            let join_id = self.join_to_id.get(&canon).copied().unwrap_or(UNKNOWN_ID);
 
             if let Some((alias1, col1, alias2, col2)) = parse_join_endpoints(join_str)
                 && let Some((u, v)) = find_edge_nodes(&alias1, &alias2)
@@ -744,7 +774,11 @@ impl JgmpFeaturizer {
                     .or_else(|| virtual_pk_nodes.get(&pk_table).copied())
                     .unwrap_or_else(|| {
                         let idx = nodes.len();
-                        let pk_table_id = self.table_to_id.get(&pk_table).copied().unwrap_or(0);
+                        let pk_table_id = self
+                            .table_to_id
+                            .get(&pk_table)
+                            .copied()
+                            .unwrap_or(UNKNOWN_ID);
                         nodes.push(JgmpNode {
                             alias: format!("__virtual_{pk_table}"),
                             table_id: pk_table_id,
@@ -761,19 +795,19 @@ impl JgmpFeaturizer {
                     .join_to_id
                     .get(&self.canonicalize_join(&e1_str))
                     .copied()
-                    .unwrap_or(0);
+                    .unwrap_or(UNKNOWN_ID);
                 let e2_id = self
                     .join_to_id
                     .get(&self.canonicalize_join(&e2_str))
                     .copied()
-                    .unwrap_or(0);
+                    .unwrap_or(UNKNOWN_ID);
                 push_edge_pair(&mut edges, u, pk_idx, e1_id);
                 push_edge_pair(&mut edges, v, pk_idx, e2_id);
                 connected_pk.insert((u, pk_table.clone()), pk_idx);
                 connected_pk.insert((v, pk_table), pk_idx);
             } else {
                 let canon = self.canonicalize_join(&raw_join);
-                let join_id = self.join_to_id.get(&canon).copied().unwrap_or(0);
+                let join_id = self.join_to_id.get(&canon).copied().unwrap_or(UNKNOWN_ID);
                 let (fk_idx, pk_idx) =
                     if (t1.as_str(), col1.as_str()) <= (t2.as_str(), col2.as_str()) {
                         (u, v)
@@ -1352,5 +1386,33 @@ mod tests {
             restored.fk_target_pk("orders", "buyer_id"),
             Some(("users".to_string(), "user_pk".to_string()))
         );
+    }
+
+    #[test]
+    fn unknown_id_is_reserved_and_real_ids_start_at_one() {
+        let mut feat = JgmpFeaturizer::new_empty(4);
+        assert_eq!(feat.id_to_table[UNKNOWN_ID], UNKNOWN_NAME);
+        assert_eq!(feat.id_to_join[UNKNOWN_ID], UNKNOWN_NAME);
+
+        let tid = feat.register_table("orders");
+        assert_eq!(tid, 1);
+        let jid = feat.get_or_register_join("orders.customer_id = customers.id");
+        assert_eq!(jid, 1);
+
+        let g = feat.featurize_query(
+            &["unseen_tbl".to_string(), "orders".to_string()],
+            &[],
+            &["unseen_tbl.x = orders.x".to_string()],
+            0.0,
+        );
+        assert_eq!(g.nodes[0].table_id, UNKNOWN_ID);
+        assert_eq!(g.nodes[1].table_id, 1);
+        assert!(g.edges.iter().all(|e| e.join_id == UNKNOWN_ID));
+
+        let (ut, uj) = feat.count_unseen(
+            &["unseen_tbl".to_string(), "orders".to_string()],
+            &["unseen_tbl.x = orders.x".to_string()],
+        );
+        assert_eq!((ut, uj), (1, 1));
     }
 }

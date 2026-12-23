@@ -248,6 +248,9 @@ mod tests {
             join: vec![],
             flow: vec![],
             has_unseen: false,
+            unseen_tables: 0,
+            unseen_joins: 0,
+            unseen_predicates: 0,
         };
         let multi_table = FeatureDict {
             table: vec![vec![3.0, 4.0], vec![5.0, 6.0]],
@@ -255,6 +258,9 @@ mod tests {
             join: vec![vec![0.4, 0.5, 0.6, 0.7]],
             flow: vec![],
             has_unseen: false,
+            unseen_tables: 0,
+            unseen_joins: 0,
+            unseen_predicates: 0,
         };
 
         let (buf, max_t, t_dim, max_p, p_dim, max_j, j_dim) =

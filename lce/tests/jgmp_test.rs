@@ -12,7 +12,7 @@ fn test_jgmp_featurizer_and_batching() {
     let mut featurizer = JgmpFeaturizer::new(64);
 
     let join_id = featurizer.get_or_register_join("t.id = ci.movie_id");
-    assert_eq!(join_id, 0);
+    assert_eq!(join_id, 1);
 
     let tables = vec!["t".to_string(), "ci".to_string()];
     let predicates = vec![Predicate {

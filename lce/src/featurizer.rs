@@ -175,6 +175,9 @@ pub struct FeatureDict {
     pub pred: Vec<Vec<f32>>,
     pub flow: Vec<Vec<f32>>,
     pub has_unseen: bool,
+    pub unseen_tables: u64,
+    pub unseen_joins: u64,
+    pub unseen_predicates: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -1461,10 +1464,10 @@ impl Featurizer {
             }
         }
 
-        let has_unseen = !unseen_tables.is_empty()
-            || !unseen_joins.is_empty()
-            || !unseen_cols.is_empty()
-            || !unseen_pred_vals.is_empty();
+        let unseen_table_count = unseen_tables.len() as u64;
+        let unseen_join_count = unseen_joins.len() as u64;
+        let unseen_pred_count = (unseen_cols.len() + unseen_pred_vals.len()) as u64;
+        let has_unseen = unseen_table_count > 0 || unseen_join_count > 0 || unseen_pred_count > 0;
 
         FeatureDict {
             table: table_feats,
@@ -1472,6 +1475,9 @@ impl Featurizer {
             pred: pred_feats,
             flow: Vec::new(),
             has_unseen,
+            unseen_tables: unseen_table_count,
+            unseen_joins: unseen_join_count,
+            unseen_predicates: unseen_pred_count,
         }
     }
 }

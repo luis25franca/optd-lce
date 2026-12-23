@@ -208,8 +208,15 @@ pub struct SubplanQuery {
     pub joins: Vec<String>,
 }
 
+/// Current serialized checkpoint format version.
+///
+/// Version 2 reserves ID `0` (`UNKNOWN_ID`) for unseen tables and joins in `JgmpFeaturizer`.
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Checkpoint {
+    #[serde(default)]
+    pub format_version: u32,
     pub model_cfg: ModelConfig,
     pub featurizer: FeaturizerState,
     #[serde(default)]

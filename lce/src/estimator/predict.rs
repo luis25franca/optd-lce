@@ -136,6 +136,21 @@ impl CardinalityEstimator {
                 Vec::with_capacity(queries.len());
             let mut comp_ranges: Vec<(usize, usize)> = Vec::with_capacity(queries.len());
             let split_components = matches!(self.model_cfg.model_type, ModelType::Jgmp);
+            let mut unseen_tables = 0u64;
+            let mut unseen_joins = 0u64;
+            for q in queries {
+                let (ut, uj) = jgmp_feat.count_unseen(&q.tables, &q.joins);
+                unseen_tables += ut;
+                unseen_joins += uj;
+            }
+            super::record_unseen_stats(unseen_tables, unseen_joins, 0);
+            if self.fallback_unseen && (unseen_tables > 0 || unseen_joins > 0) {
+                return Err(format!(
+                    "Unseen features detected in JGMP query sub-plan (tables={unseen_tables}, joins={unseen_joins})"
+                )
+                .into());
+            }
+
             for q in queries {
                 let g = jgmp_feat.featurize_subplan(&q.tables, &q.predicates, &q.joins, 0.0);
                 let start_idx = comp_graphs.len();
@@ -217,6 +232,16 @@ impl CardinalityEstimator {
             })
             .collect();
         let feat_elapsed = start_feat.elapsed();
+
+        let mut unseen_tables = 0u64;
+        let mut unseen_joins = 0u64;
+        let mut unseen_preds = 0u64;
+        for fd in &feat_dicts {
+            unseen_tables += fd.unseen_tables;
+            unseen_joins += fd.unseen_joins;
+            unseen_preds += fd.unseen_predicates;
+        }
+        super::record_unseen_stats(unseen_tables, unseen_joins, unseen_preds);
 
         let fallback_unseen = self.fallback_unseen;
 
@@ -410,7 +435,7 @@ impl CardinalityEstimator {
             for (fk_table, fk_col, pk_table, pk_col) in foreign_keys {
                 jgmp.register_foreign_key(fk_table, fk_col, pk_table, pk_col);
             }
-            let existing_joins = jgmp.id_to_join.clone();
+            let existing_joins: Vec<String> = jgmp.id_to_join.iter().skip(1).cloned().collect();
             for j in &existing_joins {
                 jgmp.register_join_with_fk_expansion(j);
             }
