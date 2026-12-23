@@ -346,58 +346,72 @@ cargo run --release -p optd-datafusion --features lce --bin lce-benchmark -- \
   --lr 0.001 \
   --memory-limit-mb 2048 \
   --timeout-secs 60 \
-  --repeat 3 \
+  --repeat 1 \
   --strategies v1_default,v1_light,mscn_sample_bm,jgmp
 ```
 
-### Summary of JOB Results (113 Queries, 2 GB Memory Pool, 60s Timeout, 3 Repeats)
+### Summary of JOB Results (113 Queries, 2 GB Memory Pool, 60s Timeout, 1 Repeat)
 
-All strategies below were run with dynamic filters disabled for reference label collection,
-catalog-declared JOB PK/FK constraints, reserved `UNKNOWN_ID = 0` (checkpoint version `2`),
-rotated strategy order across 3 repeats (timings report median `[min, max]`), and Q-errors
-computed strictly from optimizer-recorded estimates on the shared reference subset of
-**1,733 / 1,767 (98.1%)** complete subplans.
+All strategies below were run after commit `59d6f81` (preserved column digits, pre-training
+constraints/samples/row counts for offline training, self-join-preserving
+`canonical_resolved_signature`, and recursive `CardinalityEstimationV1` estimate recording)
+with dynamic filters disabled for reference label collection, catalog-declared JOB PK/FK
+constraints, reserved `UNKNOWN_ID = 0` (checkpoint version `2`), and Q-errors computed
+strictly from optimizer-recorded estimates on the shared reference subset of
+**1,725 / 1,769 (97.5%)** complete subplans.
 
 #### 5-Fold Grouped CV (`target/lce-benchmark/job-cv/report.json`)
 
-| Strategy | OK/F/T | Train | Opt median `[min, max]` | Exec median `[min, max]` | E2E median | Common-OK Exec *(109)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
+| Strategy | OK/F/T | Train | Opt | Exec | E2E | Common-OK Exec *(107)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `v1_default` | 109/4/0 | 0.00s | 187.40s `[184.30, 200.02]` | 17.25s `[17.01, 17.42]` | 204.65s | 17.42s | 3.88 | 3,354 | 30,045 | 2.03M | 1,733/1,767 | n/a | `(0, 0, 0)` |
-| `v1_light` | 109/4/0 | 0.00s | 74.26s `[72.01, 77.07]` | **16.35s** `[15.59, 16.67]` | 90.61s | **16.35s** | 3.75 | 3,289 | 26,806 | 1.13M | 1,733/1,767 | 96.5% | `(0, 0, 0)` |
-| `mscn_sample_bm` | **113/0/0** | 109.29s | **69.48s** `[69.04, 70.03]` | 17.12s `[16.57, 17.53]` | **86.57s** | 17.09s | **1.33** | 39.31 | 261.89 | 287K | 1,733/1,767 | 100.0% | `(0, 22,875, 126)` |
-| `jgmp` | **113/0/0** | 254.18s | 90.12s `[87.59, 90.57]` | 17.16s `[17.08, 18.42]` | 107.28s | 17.79s | 1.49 | **26.63** | **122.07** | **31.3K** | 1,733/1,767 | 100.0% | `(0, 22,888, 0)` |
+| `v1_default` | 107/4/2 | 0.00s | 95.73s | 15.10s | 110.83s | 15.10s | 3.83 | 3,597 | 30,573 | 2.03M | 1,725/1,769 | n/a | `(0, 0, 0)` |
+| `v1_light` | 109/4/0 | 0.00s | 79.28s | 15.68s | 94.96s | **14.81s** | 3.75 | 3,946 | 28,715 | 1.13M | 1,725/1,769 | 96.3% | `(0, 0, 0)` |
+| `mscn_sample_bm` | **113/0/0** | 104.34s | **68.83s** | 16.30s | **85.13s** | 14.92s | **1.37** | 54.65 | 254.39 | 294.5K | 1,725/1,769 | 100.0% | `(0, 833, 0)` |
+| `jgmp` | **113/0/0** | 241.01s | 89.73s | 16.68s | 106.41s | 15.38s | **1.37** | **19.93** | **47.93** | **39.9K** | 1,725/1,769 | 100.0% | `(0, 833, 0)` |
 
 #### Offline Transfer: `joblight_train` (50 ep) -> JOB (`target/lce-benchmark/job-offline/report.json`)
 
-| Strategy | OK/F/T | Train | Opt median `[min, max]` | Exec median `[min, max]` | E2E median | Common-OK Exec *(109)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
+| Strategy | OK/F/T | Train | Opt | Exec | E2E | Common-OK Exec *(109)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `v1_default` | 109/4/0 | 0.00s | 184.10s `[91.77, 188.59]` | 18.99s `[16.22, 19.45]` | 200.32s | 18.99s | 3.88 | 3,354 | 30,045 | 2.03M | 1,733/1,767 | n/a | `(0, 0, 0)` |
-| `v1_light` | 109/4/0 | 0.00s | 74.16s `[74.02, 76.42]` | **16.53s** `[15.59, 18.47]` | **92.48s** | **18.47s** | **3.75** | 3,289 | 26,806 | 1.13M | 1,733/1,767 | 96.5% | `(0, 0, 0)` |
-| `mscn_sample_bm` | **113/0/0** | 28.65s | **65.86s** `[56.87, 73.86]` | 20.26s `[17.20, 36.17]` | 93.04s | 19.66s | 69.95 | 232,848 | 790,926 | 14.06M | 1,733/1,767 | 100.0% | `(0, 840,788, 463,006)` |
-| `jgmp` | **113/0/0** | 305.68s | 94.07s `[86.10, 97.34]` | 21.36s `[19.64, 24.71]` | 116.99s | 21.33s | 4.00 | **198.96** | **1,345** | **327.8K** | 1,733/1,767 | 100.0% | `(0, 846,142, 0)` |
+| `v1_default` | 109/4/0 | 0.00s | 211.72s | 17.55s | 229.27s | 17.55s | 3.83 | **3,597** | 30,573 | 2.03M | 1,725/1,769 | n/a | `(0, 0, 0)` |
+| `v1_light` | 109/4/0 | 0.00s | 80.91s | **16.11s** | 97.03s | **16.11s** | 3.75 | 3,946 | **28,715** | **1.13M** | 1,725/1,769 | 96.3% | `(0, 0, 0)` |
+| `mscn_sample_bm` | 112/1/0 | 24.55s | **73.91s** | 18.69s | **92.60s** | 18.11s | 21.07 | 85,831 | 356,398 | 2.74M | 1,725/1,769 | 100.0% | `(0, 840,450, 428,113)` |
+| `jgmp` | **113/0/0** | 273.80s | 88.39s | 18.82s | 107.20s | 18.18s | **2.15** | 56,429 | 223,595 | 3.04M | 1,725/1,769 | 100.0% | `(0, 844,339, 0)` |
 
 Observations:
 
 - **Planning time vs. execution time (`v1_light` control):** Almost all of the end-to-end
   speedup over `v1_default` comes from the lightweight `unknown_for_columns` profiles and
-  cross-query canonical cache: `v1_light` cuts optimization time from `187.40s` to `74.26s`
-  (`2.5×` faster) while producing the fastest execution time (`16.35s` median in CV, `16.53s`
-  in offline transfer). Both learned models execute slightly more slowly than `v1_light` on
-  the 109 Common-OK queries (`17.09s` / `17.79s` in CV; `19.66s` / `21.33s` offline).
+  cross-query canonical cache: `v1_light` cuts optimization time from `211.72s` to `80.91s`
+  in the offline run (and `95.73s` to `79.28s` in CV, where `v1_default` timed out on `29b`
+  and `29c`) while producing the fastest Common-OK execution time (`14.81s` in CV, `16.11s`
+  in offline transfer). Both learned models execute more slowly than `v1_light` on the
+  Common-OK queries (`14.92s` / `15.38s` in CV; `18.11s` / `18.18s` offline).
 - **Plan robustness:** Both `v1_default` and `v1_light` OOM on the same 4 queries (`16b`,
-  `16c`, `16d`, `17e`) under the 2 GB pool. Both `mscn_sample_bm` and `jgmp` complete all
-  **113/113** queries with zero OOMs and zero timeouts in both CV and offline transfer.
-- **Accuracy (shared 1,733-subplan subset):** In 5-fold grouped CV, `mscn_sample_bm` achieves
-  the lowest median Q-error (`1.33`), while `jgmp` dominates the tail (`Q90 = 26.63`,
-  `Q95 = 122.07`, `Qmax = 31.3K`—126×, 246×, and 65× lower than `v1_default`). Notice that
-  `100.0%` hit rate reflects `fallback_unseen = false` during evaluation; unseen joins occur
-  in `~1.3%` of lookups in CV (`22,875` / `22,888` of `1,729,055`) and `~49%` of lookups in
-  offline transfer (`840,788` / `846,142`), where `mscn_sample_bm` also sees `463,006` unseen
-  predicate features.
-- **Out-of-distribution transfer (`joblight_train -> JOB`):** `joblight_train` covers only 6
-  of JOB's 21 tables (the remaining 15 are pre-registered in `extra_tables`, so
-  `unseen_tables = 0` even though their joins are unseen). `jgmp` generalizes far better than
-  `mscn_sample_bm` (`Q50 = 4.00` vs `69.95`, `Q95 = 1,345` vs `790,926`).
+  `16c`, `16d`, `17e`) under the 2 GB pool (and still OOM on those 4 queries under Phase 1's
+  4 GB pool). In 5-fold CV, both `mscn_sample_bm` and `jgmp` complete all **113/113** queries
+  with zero OOMs and zero timeouts. In offline transfer, `jgmp` completes all **113/113**
+  queries and `mscn_sample_bm` completes `112/113` (`16d` OOM).
+- **Accuracy (shared 1,725-subplan subset):** In 5-fold grouped CV, both `mscn_sample_bm`
+  and `jgmp` tie at `Q50 = 1.37`, while `jgmp` dominates the tail (`Q90 = 19.93`,
+  `Q95 = 47.93`, `Qmax = 39.9K`—180×, 638×, and 51× lower than `v1_default`). Notice that
+  `100.0%` hit rate reflects `fallback_unseen = false` during evaluation; unseen joins drop
+  sharply in CV to `833` of `1,729,055` lookups (`0.05%`, with `0` unseen predicates), vs.
+  `~49%` of lookups in offline transfer (`840,450` / `844,339`), where `mscn_sample_bm` also
+  sees `428,113` unseen predicate features.
+- **Out-of-distribution transfer (`joblight_train -> JOB`):** Fixing QueryRep `[lo, hi]`
+  range evaluation in `lce/src/sample_evaluator.rs` cut `joblight_train` validation Q-errors
+  dramatically (`mscn_sample_bm` `qmean: 41.89 -> 6.50`, `q95: 20.09 -> 7.40`; `jgmp`
+  `val_loss: 3.87 -> 0.65`, `q95: 99.45 -> 4.72`, `qmax: 315.9K -> 3.5K`), improved offline
+  `jgmp` `Q50` to **`2.15`** (beating `v1_default` `3.83` and `v1_light` `3.75`) with
+  `Qmax = 3.04M` (down from `94.6B`), and improved offline `mscn_sample_bm` across every
+  percentile (`Q50 = 21.07`, `Q90 = 85,831`, `Q95 = 356,398`, `Qmax = 2.74M`). Because
+  `joblight_train` covers only 6 of JOB's 21 tables (the remaining 15 are pre-registered in
+  `extra_tables`, so `unseen_tables = 0`), ~49% of JOB join lookups still hit `UNKNOWN_ID`
+  and untrained table projections, keeping out-of-distribution `Q90`/`Q95` worse than V1.
+- **Single-repeat note:** These updated tables reflect `--repeat 1` (not the earlier 3-repeat
+  medians), so individual strategy timings and `v1_default` timeouts (`29b`, `29c` in CV)
+  carry single-run variance.
 
 ## Verification
 

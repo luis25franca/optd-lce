@@ -518,47 +518,74 @@ pub fn find_and_load_samples() -> Result<SampleContext, Box<dyn std::error::Erro
     Err("Could not find table sample CSV files in any candidate location".into())
 }
 
+fn eval_range_list_cell(
+    cell: &str,
+    lo: &PredicateValue,
+    hi: &PredicateValue,
+    inclusive: bool,
+) -> bool {
+    let check_bound = |bound: &PredicateValue, is_lower: bool| -> bool {
+        if matches!(bound, PredicateValue::Null) {
+            return true;
+        }
+        if let (Ok(cell_num), Some(bound_num)) = (cell.parse::<f64>(), bound.try_as_f64()) {
+            match (is_lower, inclusive) {
+                (true, false) => cell_num > bound_num,
+                (true, true) => cell_num >= bound_num,
+                (false, false) => cell_num < bound_num,
+                (false, true) => cell_num <= bound_num,
+            }
+        } else {
+            let clean_cell = cell.trim_matches('\'').trim_matches('"');
+            let flat = bound.flatten();
+            let Some(first) = flat.first() else {
+                return true;
+            };
+            let clean_val = first.trim_matches('\'').trim_matches('"');
+            match (is_lower, inclusive) {
+                (true, false) => clean_cell > clean_val,
+                (true, true) => clean_cell >= clean_val,
+                (false, false) => clean_cell < clean_val,
+                (false, true) => clean_cell <= clean_val,
+            }
+        }
+    };
+    check_bound(lo, true) && check_bound(hi, false)
+}
+
 fn eval_pred_cell(cell: &str, op: &str, val: &PredicateValue) -> bool {
     let op_lower = op.to_lowercase();
     match op_lower.as_str() {
-        ">" | ">=" | "gt" | "gte" => {
-            if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), val.try_as_f64()) {
-                if op_lower.contains("=") || op_lower.contains("gte") {
-                    cell_num >= val_num
-                } else {
-                    cell_num > val_num
-                }
-            } else {
-                let clean_cell = cell.trim_matches('\'').trim_matches('"');
-                let flat = val.flatten();
-                if let Some(first) = flat.first() {
-                    let clean_val = first.trim_matches('\'').trim_matches('"');
-                    if op_lower.contains("=") || op_lower.contains("gte") {
-                        clean_cell >= clean_val
-                    } else {
-                        clean_cell > clean_val
-                    }
-                } else {
-                    false
-                }
+        ">" | ">=" | "gt" | "gte" | "<" | "<=" | "lt" | "lte" | "between" => {
+            if let PredicateValue::List(items) = val
+                && items.len() == 2
+            {
+                let inclusive = op_lower == "between"
+                    || op_lower.contains('=')
+                    || op_lower.contains("lte")
+                    || op_lower.contains("gte");
+                return eval_range_list_cell(cell, &items[0], &items[1], inclusive);
             }
-        }
-        "<" | "<=" | "lt" | "lte" => {
+            let is_gt = op_lower.starts_with('>') || op_lower.starts_with("gt");
+            let inclusive =
+                op_lower.contains('=') || op_lower.contains("gte") || op_lower.contains("lte");
             if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), val.try_as_f64()) {
-                if op_lower.contains("=") || op_lower.contains("lte") {
-                    cell_num <= val_num
-                } else {
-                    cell_num < val_num
+                match (is_gt, inclusive) {
+                    (true, true) => cell_num >= val_num,
+                    (true, false) => cell_num > val_num,
+                    (false, true) => cell_num <= val_num,
+                    (false, false) => cell_num < val_num,
                 }
             } else {
                 let clean_cell = cell.trim_matches('\'').trim_matches('"');
                 let flat = val.flatten();
                 if let Some(first) = flat.first() {
                     let clean_val = first.trim_matches('\'').trim_matches('"');
-                    if op_lower.contains("=") || op_lower.contains("lte") {
-                        clean_cell <= clean_val
-                    } else {
-                        clean_cell < clean_val
+                    match (is_gt, inclusive) {
+                        (true, true) => clean_cell >= clean_val,
+                        (true, false) => clean_cell > clean_val,
+                        (false, true) => clean_cell <= clean_val,
+                        (false, false) => clean_cell < clean_val,
                     }
                 } else {
                     false
@@ -566,11 +593,15 @@ fn eval_pred_cell(cell: &str, op: &str, val: &PredicateValue) -> bool {
             }
         }
         "=" | "eq" => {
-            if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), val.try_as_f64()) {
+            let scalar = match val {
+                PredicateValue::List(items) if items.len() == 1 => &items[0],
+                other => other,
+            };
+            if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), scalar.try_as_f64()) {
                 (cell_num - val_num).abs() < 1e-9
             } else {
                 let clean_cell = cell.trim_matches('\'').trim_matches('"');
-                let flat = val.flatten();
+                let flat = scalar.flatten();
                 if flat.is_empty() {
                     false
                 } else {
@@ -580,7 +611,11 @@ fn eval_pred_cell(cell: &str, op: &str, val: &PredicateValue) -> bool {
             }
         }
         "!=" | "<>" | "neq" => {
-            if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), val.try_as_f64()) {
+            let scalar = match val {
+                PredicateValue::List(items) if items.len() == 1 => &items[0],
+                other => other,
+            };
+            if let (Ok(cell_num), Some(val_num)) = (cell.parse::<f64>(), scalar.try_as_f64()) {
                 (cell_num - val_num).abs() >= 1e-9
             } else {
                 let clean_cell = cell.trim_matches('\'').trim_matches('"');
@@ -1044,5 +1079,38 @@ mod tests {
             value: PredicateValue::Float(25.0),
         }];
         assert_eq!(table.evaluate(&preds), vec![1]);
+    }
+
+    #[test]
+    fn test_eval_pred_cell_handles_qrep_range_lists_numerically() {
+        // QueryRep encodes `> 1977` as ("lt", [1977, null]) and `< 4` as ("lt", [null, 4]).
+        let gt_1977 = PredicateValue::List(vec![PredicateValue::Int(1977), PredicateValue::Null]);
+        assert!(eval_pred_cell("2000", "lt", &gt_1977));
+        assert!(!eval_pred_cell("1977", "lt", &gt_1977));
+        assert!(!eval_pred_cell("1950", "lt", &gt_1977));
+
+        let lt_4 = PredicateValue::List(vec![PredicateValue::Null, PredicateValue::Int(4)]);
+        assert!(eval_pred_cell("2", "lt", &lt_4));
+        assert!(!eval_pred_cell("4", "lt", &lt_4));
+        assert!(!eval_pred_cell("10", "lt", &lt_4));
+
+        // Ensure numeric comparison, not lexicographic string comparison ("100000" > "71403").
+        let gt_71403 = PredicateValue::List(vec![PredicateValue::Int(71403), PredicateValue::Null]);
+        assert!(eval_pred_cell("100000", "lt", &gt_71403));
+        assert!(!eval_pred_cell("8000", "lt", &gt_71403));
+
+        // Two-sided open and closed ranges.
+        let open_range =
+            PredicateValue::List(vec![PredicateValue::Int(1990), PredicateValue::Int(2010)]);
+        assert!(eval_pred_cell("2000", "lt", &open_range));
+        assert!(!eval_pred_cell("1990", "lt", &open_range));
+        assert!(!eval_pred_cell("2010", "lt", &open_range));
+        assert!(eval_pred_cell("1990", "lte", &open_range));
+        assert!(eval_pred_cell("2010", "lte", &open_range));
+
+        // Single-element list equality uses numeric comparison.
+        let eq_10 = PredicateValue::List(vec![PredicateValue::Int(10)]);
+        assert!(eval_pred_cell("10.0", "eq", &eq_10));
+        assert!(!eval_pred_cell("11", "eq", &eq_10));
     }
 }
