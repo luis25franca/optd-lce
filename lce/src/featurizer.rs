@@ -167,6 +167,32 @@ impl PredicateValue {
 // Feature output
 // ---------------------------------------------------------------------------
 
+/// Strips trailing instance digits only from the table alias before `.` on each side of a
+/// join equality, preserving digits in column names (e.g. `t_2.k1 = u_3.k2` -> `t.k1=u.k2`).
+pub fn strip_join_instance_digits(join: &str) -> String {
+    join.split('=')
+        .map(|side| {
+            let side = side.trim();
+            if let Some((alias, col)) = side.split_once('.') {
+                let norm_alias = if let Some((prefix, suffix)) = alias.rsplit_once('_')
+                    && !prefix.is_empty()
+                    && !suffix.is_empty()
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+                {
+                    prefix
+                } else {
+                    let trimmed = alias.trim_end_matches(|c: char| c.is_ascii_digit());
+                    if trimmed.is_empty() { alias } else { trimmed }
+                };
+                format!("{norm_alias}.{col}")
+            } else {
+                side.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("=")
+}
+
 /// The feature dict returned for a subplan, mirroring Python's `featdict`.
 #[derive(Debug, Clone)]
 pub struct FeatureDict {
@@ -384,28 +410,6 @@ impl Featurizer {
             templates: Vec::new(),
         }
     }
-
-    // -----------------------------------------------------------------------
-    // join_col_map selection
-    // -----------------------------------------------------------------------
-
-    // Unused method, adapted from original python source code
-    //
-    //
-    //
-    /*
-    fn select_join_col_map(&mut self, workload: &str, template_name: &str) {
-        self.join_col_map = if template_name.contains("stats") {
-            build_join_map_stats()
-        } else if workload.contains("ergast") {
-            build_join_map_ergast()
-        } else if workload.contains("synth") {
-            build_join_map_synth()
-        } else {
-            build_join_map_imdb()
-        };
-    }
-    */
 
     // -----------------------------------------------------------------------
     // Normalisation helpers
@@ -799,7 +803,7 @@ impl Featurizer {
         for j in joins {
             let real_j = self.join_str_to_real_join(j);
             let key_join = if !self.cfg.feat_separate_alias {
-                let norm_join = strip_digits(&real_j);
+                let norm_join = strip_join_instance_digits(&real_j);
                 let mut keys: Vec<&str> = norm_join.split('=').collect();
                 keys.sort();
                 keys.join(",")
@@ -1025,7 +1029,7 @@ impl Featurizer {
         let mut jfeats = vec![0.0f32; self.join_features_len];
 
         let join_str2 = if !self.cfg.feat_separate_alias {
-            strip_digits(&join_str)
+            strip_join_instance_digits(&join_str)
         } else {
             join_str.clone()
         };
@@ -1188,7 +1192,7 @@ impl Featurizer {
                 for j in joins {
                     let real_j = self.join_str_to_real_join(j);
                     let key_join = if !self.cfg.feat_separate_alias {
-                        let norm_join = strip_digits(&real_j);
+                        let norm_join = strip_join_instance_digits(&real_j);
                         let mut keys: Vec<&str> = norm_join.split('=').collect();
                         keys.sort();
                         keys.join(",")
@@ -1839,5 +1843,17 @@ mod tests {
             },
         );
         assert_eq!(f.resolve_pred_col("users_2.age"), "users.age");
+    }
+
+    #[test]
+    fn test_strip_join_instance_digits_preserves_column_digits() {
+        assert_eq!(strip_join_instance_digits("t.k1 = u.k1"), "t.k1=u.k1");
+        assert_eq!(strip_join_instance_digits("t.k1 = u.k2"), "t.k1=u.k2");
+        assert_ne!(
+            strip_join_instance_digits("t.k1 = u.k1"),
+            strip_join_instance_digits("t.k1 = u.k2")
+        );
+        assert_eq!(strip_join_instance_digits("t_2.k1 = u_3.k1"), "t.k1=u.k1");
+        assert_eq!(strip_join_instance_digits("t1.k1 = u2.k2"), "t.k1=u.k2");
     }
 }

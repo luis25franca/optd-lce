@@ -457,20 +457,6 @@ impl CardinalityEstimator {
         self.clear_cache();
     }
 
-    /// Attach or clear an optional live PostgreSQL single-table estimator for JGMP/Hybrid node
-    /// `log_cardinality` features (`use_pg_estimates` is false unless explicitly enabled).
-    pub fn set_jgmp_pg_estimator(
-        &mut self,
-        estimator: Option<crate::jgmp_featurizer::PgSingleTableEstimator>,
-    ) {
-        if let Some(ref mut jgmp) = self.jgmp_featurizer {
-            jgmp.use_pg_estimates = estimator.is_some();
-            jgmp.pg_single_table_estimator = estimator;
-            jgmp.clear_node_cache();
-        }
-        self.clear_cache();
-    }
-
     /// Get the in-memory sample context if available (checking both MSCN and JGMP featurizers).
     pub fn sample_context(&self) -> Option<std::sync::Arc<crate::sample_evaluator::SampleContext>> {
         self.featurizer.sample_context.clone().or_else(|| {
