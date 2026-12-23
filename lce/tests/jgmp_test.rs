@@ -303,6 +303,8 @@ fn test_jgmp_cache_and_clear() {
 #[test]
 fn test_fk_pk_edge_direction_invariance() {
     let mut featurizer = JgmpFeaturizer::new(16);
+    featurizer.register_primary_key("title", "id");
+    featurizer.register_foreign_key("cast_info", "movie_id", "title", "id");
     featurizer.get_or_register_join("t.id = ci.movie_id");
 
     let tables = vec!["t".to_string(), "ci".to_string()];
@@ -444,6 +446,9 @@ fn test_jgmp_fs_fk_canonicalization_connected_components_and_monotonicity() {
     assert!(!feat.use_pg_estimates);
 
     // Filtered node gets lower log_cardinality than unfiltered base table.
+    feat.register_primary_key("title", "id");
+    feat.register_foreign_key("cast_info", "movie_id", "title", "id");
+    feat.register_foreign_key("movie_keyword", "movie_id", "title", "id");
     feat.register_join_with_fk_expansion("ci.movie_id = mk.movie_id");
     let filt_g = feat.featurize_subplan(&["t".to_string()], &p_2000, &[], 0.0);
     let unfilt_g = feat.featurize_subplan(&["t".to_string()], &[], &[], 0.0);

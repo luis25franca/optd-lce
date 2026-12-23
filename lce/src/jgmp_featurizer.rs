@@ -321,28 +321,21 @@ impl JgmpFeaturizer {
         self.foreign_keys.insert(format!("{ft}.{fc}"), (pt, pc));
     }
 
-    /// Return whether `col` is a primary key of `table`.
-    ///
-    /// Explicitly registered primary keys for `table` take precedence over the built-in
-    /// JOB/TPC-H fallback heuristic.
+    /// Return whether `col` is a registered primary key of `table`.
     pub fn is_primary_key(&self, table: &str, col: &str) -> bool {
         let t = table.trim().to_ascii_lowercase();
         let c = col.trim().to_ascii_lowercase();
-        if let Some(cols) = self.primary_keys.get(&t) {
-            return cols.contains(&c);
-        }
-        is_primary_key_column(&t, &c)
+        self.primary_keys
+            .get(&t)
+            .is_some_and(|cols| cols.contains(&c))
     }
 
-    /// Return the target primary key `(pk_table, pk_col)` referenced by foreign-key column
-    /// `(table, col)`, checking dynamic registrations before built-in JOB/TPC-H mappings.
+    /// Return the target primary key `(pk_table, pk_col)` referenced by registered foreign-key
+    /// column `(table, col)`.
     pub fn fk_target_pk(&self, table: &str, col: &str) -> Option<(String, String)> {
         let t = table.trim().to_ascii_lowercase();
         let c = col.trim().to_ascii_lowercase();
-        if let Some(target) = self.foreign_keys.get(&format!("{t}.{c}")) {
-            return Some(target.clone());
-        }
-        fk_target_pk_table(&t, &c).map(|(pt, pc)| (pt.to_string(), pc.to_string()))
+        self.foreign_keys.get(&format!("{t}.{c}")).cloned()
     }
 
     pub fn register_alias(&mut self, alias: &str, table: &str) {
@@ -700,25 +693,30 @@ impl JgmpFeaturizer {
         let mut virtual_pk_nodes: HashMap<String, usize> = HashMap::new();
         let mut fk_fk_joins: Vec<(usize, String, usize, String, String)> = Vec::new();
 
-        let mut push_edge_pair =
-            |edges: &mut Vec<JgmpEdge>, fk_idx: usize, pk_idx: usize, join_id: usize| {
-                if seen_edges.insert((fk_idx, pk_idx, join_id, true)) {
-                    edges.push(JgmpEdge {
-                        src_node_idx: fk_idx,
-                        dst_node_idx: pk_idx,
-                        join_id,
-                        direction: 1.0,
-                    });
-                }
-                if seen_edges.insert((pk_idx, fk_idx, join_id, false)) {
-                    edges.push(JgmpEdge {
-                        src_node_idx: pk_idx,
-                        dst_node_idx: fk_idx,
-                        join_id,
-                        direction: 0.0,
-                    });
-                }
-            };
+        let mut push_edge_pair = |edges: &mut Vec<JgmpEdge>,
+                                  src_idx: usize,
+                                  dst_idx: usize,
+                                  join_id: usize,
+                                  fwd_dir: f32,
+                                  rev_dir: f32| {
+            let fwd_tag = fwd_dir > 0.5;
+            if seen_edges.insert((src_idx, dst_idx, join_id, fwd_tag)) {
+                edges.push(JgmpEdge {
+                    src_node_idx: src_idx,
+                    dst_node_idx: dst_idx,
+                    join_id,
+                    direction: fwd_dir,
+                });
+            }
+            if seen_edges.insert((dst_idx, src_idx, join_id, !fwd_tag)) {
+                edges.push(JgmpEdge {
+                    src_node_idx: dst_idx,
+                    dst_node_idx: src_idx,
+                    join_id,
+                    direction: rev_dir,
+                });
+            }
+        };
 
         for join_str in joins {
             let canon = self.canonicalize_join(join_str);
@@ -740,7 +738,7 @@ impl JgmpFeaturizer {
                     } else {
                         (u, v)
                     };
-                    push_edge_pair(&mut edges, fk_idx, pk_idx, join_id);
+                    push_edge_pair(&mut edges, fk_idx, pk_idx, join_id, 1.0, 0.0);
                     if !pk1 && pk2 {
                         if let Some((pk_table, _)) = self.fk_target_pk(&t1, &col1)
                             && pk_table == t2
@@ -801,20 +799,22 @@ impl JgmpFeaturizer {
                     .get(&self.canonicalize_join(&e2_str))
                     .copied()
                     .unwrap_or(UNKNOWN_ID);
-                push_edge_pair(&mut edges, u, pk_idx, e1_id);
-                push_edge_pair(&mut edges, v, pk_idx, e2_id);
+                push_edge_pair(&mut edges, u, pk_idx, e1_id, 1.0, 0.0);
+                push_edge_pair(&mut edges, v, pk_idx, e2_id, 1.0, 0.0);
                 connected_pk.insert((u, pk_table.clone()), pk_idx);
                 connected_pk.insert((v, pk_table), pk_idx);
             } else {
+                // No known PK/FK metadata: emit neutral bidirectional edges (direction = 0.5)
+                // without creating any virtual PK node.
                 let canon = self.canonicalize_join(&raw_join);
                 let join_id = self.join_to_id.get(&canon).copied().unwrap_or(UNKNOWN_ID);
-                let (fk_idx, pk_idx) =
-                    if (t1.as_str(), col1.as_str()) <= (t2.as_str(), col2.as_str()) {
-                        (u, v)
-                    } else {
-                        (v, u)
-                    };
-                push_edge_pair(&mut edges, fk_idx, pk_idx, join_id);
+                let (a_idx, b_idx) = if (t1.as_str(), col1.as_str()) <= (t2.as_str(), col2.as_str())
+                {
+                    (u, v)
+                } else {
+                    (v, u)
+                };
+                push_edge_pair(&mut edges, a_idx, b_idx, join_id, 0.5, 0.5);
             }
         }
 
@@ -1143,54 +1143,6 @@ pub fn greedy_feature_selection(matrix: &[Vec<f64>], k: usize, regularization: f
     chosen
 }
 
-/// Return the canonical primary key `(table, column)` referenced by foreign-key column `(table, col)`.
-fn fk_target_pk_table(table_name: &str, col_name: &str) -> Option<(&'static str, &'static str)> {
-    let col = col_name.trim().to_ascii_lowercase();
-    match (table_name, col.as_str()) {
-        // IMDb JOB foreign keys
-        (_, "movie_id")
-        | ("movie_link", "linked_movie_id")
-        | ("aka_title" | "title", "episode_of_id") => Some(("title", "id")),
-        (_, "person_id") => Some(("name", "id")),
-        ("movie_companies", "company_id") => Some(("company_name", "id")),
-        ("movie_companies", "company_type_id") => Some(("company_type", "id")),
-        ("movie_keyword", "keyword_id") => Some(("keyword", "id")),
-        ("aka_title" | "title", "kind_id") => Some(("kind_type", "id")),
-        (_, "info_type_id") => Some(("info_type", "id")),
-        ("cast_info", "role_id") => Some(("role_type", "id")),
-        ("cast_info", "person_role_id") => Some(("char_name", "id")),
-        ("movie_link", "link_type_id") => Some(("link_type", "id")),
-        ("complete_cast", "subject_id" | "status_id") => Some(("comp_cast_type", "id")),
-        // TPC-H foreign keys
-        ("orders", "o_custkey") => Some(("customer", "c_custkey")),
-        ("lineitem", "l_orderkey") => Some(("orders", "o_orderkey")),
-        ("lineitem", "l_partkey") | ("partsupp", "ps_partkey") => Some(("part", "p_partkey")),
-        ("lineitem", "l_suppkey") | ("partsupp", "ps_suppkey") => Some(("supplier", "s_suppkey")),
-        ("customer", "c_nationkey") | ("supplier", "s_nationkey") => {
-            Some(("nation", "n_nationkey"))
-        }
-        ("nation", "n_regionkey") => Some(("region", "r_regionkey")),
-        _ => None,
-    }
-}
-
-/// Return whether `col_name` is a primary key column for `table_name` in JOB or TPC-H.
-fn is_primary_key_column(table_name: &str, col_name: &str) -> bool {
-    let col = col_name.trim().to_ascii_lowercase();
-    if col == "id" {
-        return true;
-    }
-    matches!(
-        (table_name, col.as_str()),
-        ("region", "r_regionkey")
-            | ("nation", "n_nationkey")
-            | ("part", "p_partkey")
-            | ("supplier", "s_suppkey")
-            | ("customer", "c_custkey")
-            | ("orders", "o_orderkey")
-    )
-}
-
 /// Extract `(left_alias, left_col, right_alias, right_col)` from a join clause.
 pub(crate) fn parse_join_endpoints(join_clause: &str) -> Option<(String, String, String, String)> {
     let parts: Vec<&str> = if join_clause.contains('=') {
@@ -1414,5 +1366,44 @@ mod tests {
             &["unseen_tbl.x = orders.x".to_string()],
         );
         assert_eq!((ut, uj), (1, 1));
+    }
+
+    #[test]
+    fn no_hardcoded_job_fk_applied_to_other_schemas() {
+        let mut feat = JgmpFeaturizer::new_empty(4);
+        feat.register_table("bookings");
+        feat.register_table("visits");
+        feat.get_or_register_join("bookings.person_id = visits.person_id");
+
+        // Without registered FKs, bookings.person_id = visits.person_id must NOT
+        // add IMDb's virtual `name` node; it emits neutral direction = 0.5 edges.
+        let g = feat.featurize_query(
+            &["bookings".to_string(), "visits".to_string()],
+            &[],
+            &["bookings.person_id = visits.person_id".to_string()],
+            0.0,
+        );
+        assert_eq!(g.nodes.len(), 2, "must not add virtual IMDb node: {g:?}");
+        assert!(g.nodes.iter().all(|n| !n.alias.contains("name")));
+        assert_eq!(g.edges.len(), 2);
+        assert!(
+            g.edges.iter().all(|e| (e.direction - 0.5).abs() < 1e-6),
+            "unknown-key edges must use neutral direction 0.5: {:?}",
+            g.edges
+        );
+
+        // Once the real FK to `patients(id)` is registered, the virtual node is `patients`.
+        feat.register_table("patients");
+        feat.register_primary_key("patients", "id");
+        feat.register_foreign_key("bookings", "person_id", "patients", "id");
+        feat.register_foreign_key("visits", "person_id", "patients", "id");
+        let g2 = feat.featurize_query(
+            &["bookings".to_string(), "visits".to_string()],
+            &[],
+            &["bookings.person_id = visits.person_id".to_string()],
+            0.0,
+        );
+        assert_eq!(g2.nodes.len(), 3);
+        assert_eq!(g2.nodes[2].alias, "__virtual_patients");
     }
 }
