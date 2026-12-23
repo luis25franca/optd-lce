@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use datafusion::arrow::array::{Array, Float64Array};
 use datafusion::arrow::compute::cast;
@@ -23,7 +24,6 @@ use datafusion::physical_expr::expressions::{
 };
 use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
-use datafusion::physical_plan::displayable;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
 use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
@@ -35,6 +35,7 @@ use datafusion::physical_plan::sorts::sort_preserving_merge::SortPreservingMerge
 use datafusion::physical_plan::{ExecutionPlan, PhysicalExpr};
 use datafusion::prelude::SessionContext;
 use datafusion_datasource::file_scan_config::FileScanConfig;
+use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use futures::StreamExt;
 use lce::estimator::{CardinalityEstimator, EvalMetrics, default_device};
@@ -46,6 +47,125 @@ use lce::sample_evaluator::{SampleContext, TableSample};
 use lce::training::Sample;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+
+/// Disable DataFusion runtime dynamic filter pushdown so physical execution metrics
+/// reflect true unpruned operator cardinalities during label collection.
+///
+/// Labels collected with dynamic filters enabled may be artificially lowered by runtime
+/// row-group or page pruning and must not be used for training or Q-error evaluation.
+pub fn disable_dynamic_filters(
+    mut cfg: datafusion::prelude::SessionConfig,
+) -> datafusion::prelude::SessionConfig {
+    let opts = &mut cfg.options_mut().optimizer;
+    opts.enable_dynamic_filter_pushdown = false;
+    opts.enable_join_dynamic_filter_pushdown = false;
+    opts.enable_topk_dynamic_filter_pushdown = false;
+    opts.enable_aggregate_dynamic_filter_pushdown = false;
+    cfg
+}
+
+/// Returns `true` if any DataFusion runtime dynamic filter pushdown option is enabled.
+pub fn has_dynamic_filters_enabled(cfg: &datafusion::prelude::SessionConfig) -> bool {
+    let opts = &cfg.options().optimizer;
+    opts.enable_dynamic_filter_pushdown
+        || opts.enable_join_dynamic_filter_pushdown
+        || opts.enable_topk_dynamic_filter_pushdown
+        || opts.enable_aggregate_dynamic_filter_pushdown
+}
+
+static UNRESOLVED_TABLE_SCANS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the number of physical scans skipped because they could not be mapped
+/// to a registered table name.
+pub fn unresolved_table_scans() -> u64 {
+    UNRESOLVED_TABLE_SCANS.load(Ordering::Relaxed)
+}
+
+/// Resets the unresolved physical table-scan counter to zero.
+pub fn reset_unresolved_table_scans() {
+    UNRESOLVED_TABLE_SCANS.store(0, Ordering::Relaxed);
+}
+
+/// Maps physical DataFusion scan sources back to registered catalog table names.
+///
+/// Built from a `SessionContext`'s registered providers rather than guessing from file
+/// stems or benchmark aliases.
+#[derive(Debug, Clone, Default)]
+pub struct TableNameResolver {
+    /// `(normalized_url_prefix, table_name)` sorted longest-prefix first.
+    path_prefixes: Vec<(String, String)>,
+    /// Maps `Arc::as_ptr(&provider.schema()) as usize` to the unique registered table name
+    /// (`None` when multiple tables share the exact same `Arc<Schema>` pointer).
+    schema_ptrs: HashMap<usize, Option<String>>,
+}
+
+impl TableNameResolver {
+    /// Inspects all registered tables in `datafusion.public` to build a resolver.
+    pub async fn from_session(session: &SessionContext) -> Self {
+        let mut path_prefixes: Vec<(String, String)> = Vec::new();
+        let mut schema_ptrs: HashMap<usize, Option<String>> = HashMap::new();
+
+        let Some(schema) = session
+            .catalog("datafusion")
+            .and_then(|cat| cat.schema("public"))
+        else {
+            return Self::default();
+        };
+
+        for table_name in schema.table_names() {
+            let Ok(Some(provider)) = schema.table(&table_name).await else {
+                continue;
+            };
+            if let Some(listing) =
+                provider.downcast_ref::<datafusion::datasource::listing::ListingTable>()
+            {
+                for url in listing.table_paths() {
+                    let prefix = url.prefix().as_ref().trim_matches('/').to_string();
+                    path_prefixes.push((prefix, table_name.clone()));
+                }
+            } else {
+                let ptr = Arc::as_ptr(&provider.schema()) as usize;
+                schema_ptrs
+                    .entry(ptr)
+                    .and_modify(|existing| {
+                        if existing.as_deref() != Some(table_name.as_str()) {
+                            *existing = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(table_name.clone()));
+            }
+        }
+
+        path_prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Self {
+            path_prefixes,
+            schema_ptrs,
+        }
+    }
+
+    /// Resolves a file object location string to a registered table name using longest-prefix match.
+    pub fn resolve_file_location(&self, location: &str) -> Option<&str> {
+        let loc = location.trim_matches('/');
+        for (prefix, table_name) in &self.path_prefixes {
+            if prefix.is_empty() {
+                continue;
+            }
+            if loc == prefix
+                || loc
+                    .strip_prefix(prefix.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            {
+                return Some(table_name.as_str());
+            }
+        }
+        None
+    }
+
+    /// Resolves a non-listing provider schema `Arc` pointer to its unique registered table name.
+    pub fn resolve_schema_ptr(&self, ptr: usize) -> Option<&str> {
+        self.schema_ptrs.get(&ptr).and_then(|v| v.as_deref())
+    }
+}
 
 /// Intermediate telemetry extracted from a single physical subtree.
 #[derive(Debug, Clone, Default)]
@@ -71,8 +191,11 @@ struct SubtreeState {
     /// Index in `out` if this subtree emitted a bare single-table scan (no predicates yet).
     bare_scan_out_idx: Option<usize>,
     /// `true` when this subtree includes operators outside SPJ inner-join scope
-    /// (`AggregateExec`, `GlobalLimitExec`, `LocalLimitExec`, or non-inner join).
+    /// (`AggregateExec`, `GlobalLimitExec`, `LocalLimitExec`, non-inner join, or unmodeled predicate).
     unsupported: bool,
+    /// `true` when this subtree's output row count may not reflect its true cardinality
+    /// (under a limit/`fetch`, or an unread probe side of a hash join with an empty build side).
+    incomplete: bool,
 }
 
 /// Model family managed by [`OnlineLceTrainer`].
@@ -85,6 +208,10 @@ pub enum LceModelKind {
 /// Registers benchmark shorthand aliases (JOB / TPC-H) into `featurizer` only when
 /// their target table exists in `active_tables` and the alias does not collide with a
 /// real table in `active_tables`.
+///
+/// Only for benchmark/demo workloads that use shorthand aliases; generic online training
+/// resolves canonical registered table names directly via `LceFeatureExtractor` and
+/// [`TableNameResolver`].
 pub fn register_standard_aliases_for_tables(featurizer: &mut Featurizer, active_tables: &[String]) {
     let active_set: HashSet<String> = active_tables
         .iter()
@@ -96,21 +223,6 @@ pub fn register_standard_aliases_for_tables(featurizer: &mut Featurizer, active_
                 .aliases
                 .entry(alias.to_string())
                 .or_insert_with(|| table.to_string());
-        }
-    }
-}
-
-fn register_jgmp_aliases_for_tables(
-    jf: &mut lce::jgmp_featurizer::JgmpFeaturizer,
-    active_tables: &[String],
-) {
-    let active_set: HashSet<String> = active_tables
-        .iter()
-        .map(|t| t.trim().to_ascii_lowercase())
-        .collect();
-    for &(alias, table) in lce::STANDARD_BENCHMARK_ALIASES {
-        if active_set.contains(table) && !active_set.contains(alias) {
-            jf.register_alias(alias, table);
         }
     }
 }
@@ -316,7 +428,11 @@ pub struct OnlineLceTrainer {
     pub jgmp_bitmap_size: usize,
     pub sample_bitmap_num: usize,
     pub query_mask_p: f64,
-    pub raw_history: Vec<(String, RawQueryTelemetry)>,
+    /// Bounded Algorithm R reservoir of raw query telemetry retained for periodic retraining.
+    pub raw_reservoir: Vec<(String, RawQueryTelemetry)>,
+    queries_ingested: usize,
+    reservoir_rng: StdRng,
+    pub table_name_resolver: Option<TableNameResolver>,
     pub estimator: Option<Arc<CardinalityEstimator>>,
 }
 
@@ -343,9 +459,18 @@ impl OnlineLceTrainer {
             jgmp_bitmap_size: 16,
             sample_bitmap_num: 16,
             query_mask_p: 0.20,
-            raw_history: Vec::new(),
+            raw_reservoir: Vec::new(),
+            queries_ingested: 0,
+            reservoir_rng: StdRng::seed_from_u64(42),
+            table_name_resolver: None,
             estimator: None,
         }
+    }
+
+    /// Attach a [`TableNameResolver`] used to map physical scans back to registered table names.
+    pub fn with_table_name_resolver(mut self, resolver: TableNameResolver) -> Self {
+        self.table_name_resolver = Some(resolver);
+        self
     }
 
     /// Attach exact base-table row counts (used by JGMP node features).
@@ -392,7 +517,6 @@ impl OnlineLceTrainer {
             featurizer.tables.insert(norm.clone());
             featurizer.aliases.entry(norm.clone()).or_insert(norm);
         }
-        register_standard_aliases_for_tables(&mut featurizer, &self.tables);
         featurizer.column_stats = self.base_column_stats.clone();
 
         let mut max_t = 1usize;
@@ -536,9 +660,6 @@ impl OnlineLceTrainer {
                         &self.primary_keys,
                         &self.foreign_keys,
                     );
-                if let Some(ref mut jf) = est.jgmp_featurizer {
-                    register_jgmp_aliases_for_tables(jf, &self.tables);
-                }
                 if !self.table_row_counts.is_empty() {
                     est.set_jgmp_table_row_counts(self.table_row_counts.clone());
                 }
@@ -551,10 +672,7 @@ impl OnlineLceTrainer {
             self.replay_buffer.capacity,
             self.replay_buffer.retrain_interval,
         );
-        let target_featurizer = match self.kind {
-            LceModelKind::MscnSampleBm => estimator.featurizer().clone(),
-            LceModelKind::Jgmp => estimator.featurizer().clone(),
-        };
+        let target_featurizer = estimator.featurizer().clone();
         for (idx, &(qname, raw)) in telemetry.iter().enumerate() {
             let exp = build_query_experience_from_raw_telemetry(
                 raw,
@@ -599,8 +717,9 @@ impl OnlineLceTrainer {
         est.save(path).map_err(|e| e.to_string())
     }
 
-    /// Progressive online loop step: extracts telemetry from an executed DataFusion plan,
-    /// stores it in the replay buffer, and retrains when the retrain cadence triggers.
+    /// Periodic retraining step: extracts telemetry from an executed DataFusion plan,
+    /// stores it in the bounded Algorithm R reservoir (`capacity`), and retrains from the
+    /// reservoir snapshot when `retrain_interval` triggers.
     pub fn ingest_plan_and_maybe_retrain(
         &mut self,
         plan: &Arc<dyn ExecutionPlan>,
@@ -610,12 +729,36 @@ impl OnlineLceTrainer {
         lr: f64,
         batch_size: usize,
     ) -> Result<Option<EvalMetrics>, String> {
-        let raw = collect_raw_query_telemetry(plan, root_row_count);
-        self.raw_history.push((query_name.to_string(), raw));
+        let raw = collect_raw_query_telemetry_with_resolver(
+            plan,
+            root_row_count,
+            self.table_name_resolver.as_ref(),
+        );
+        self.ingest_raw_telemetry(query_name, raw, epochs, lr, batch_size)
+    }
+
+    fn ingest_raw_telemetry(
+        &mut self,
+        query_name: &str,
+        raw: RawQueryTelemetry,
+        epochs: usize,
+        lr: f64,
+        batch_size: usize,
+    ) -> Result<Option<EvalMetrics>, String> {
+        let cap = self.replay_buffer.capacity.max(1);
+        self.queries_ingested += 1;
+        if self.raw_reservoir.len() < cap {
+            self.raw_reservoir.push((query_name.to_string(), raw));
+        } else {
+            let j = self.reservoir_rng.gen_range(0..self.queries_ingested);
+            if j < cap {
+                self.raw_reservoir[j] = (query_name.to_string(), raw);
+            }
+        }
 
         let interval = self.replay_buffer.retrain_interval.max(1);
-        if self.raw_history.len().is_multiple_of(interval) {
-            let snapshot: Vec<(String, RawQueryTelemetry)> = self.raw_history.clone();
+        if self.queries_ingested.is_multiple_of(interval) {
+            let snapshot: Vec<(String, RawQueryTelemetry)> = self.raw_reservoir.clone();
             let borrowed: Vec<(&str, &RawQueryTelemetry)> =
                 snapshot.iter().map(|(n, r)| (n.as_str(), r)).collect();
             let metrics = self.train_on_telemetry(&borrowed, epochs, lr, batch_size)?;
@@ -643,15 +786,25 @@ pub fn sample_from_feature_dict(
 
 /// Recursively traverses a local DataFusion physical execution plan after execution,
 /// extracting normalized, deduplicated subtree telemetry (`tables`, `joins`, `predicates`,
-/// `actual_rows`).
+/// `actual_rows`) without a [`TableNameResolver`] (unresolvable scans are skipped and counted).
 pub fn collect_raw_query_telemetry(
     plan: &Arc<dyn ExecutionPlan>,
     root_row_count: usize,
 ) -> RawQueryTelemetry {
-    let mut subtrees = Vec::new();
-    let root_state = collect_subtree_telemetry_inner(plan, &mut subtrees);
+    collect_raw_query_telemetry_with_resolver(plan, root_row_count, None)
+}
 
-    let plan_has_limit = has_limit_operator(plan);
+/// Recursively traverses a local DataFusion physical execution plan after execution using
+/// `resolver` to map physical scans back to registered table names.
+pub fn collect_raw_query_telemetry_with_resolver(
+    plan: &Arc<dyn ExecutionPlan>,
+    root_row_count: usize,
+    resolver: Option<&TableNameResolver>,
+) -> RawQueryTelemetry {
+    let mut subtrees = Vec::new();
+    let root_state = collect_subtree_telemetry_inner(plan, &mut subtrees, false, resolver);
+
+    let plan_has_limit = has_limit_operator(plan) || has_fetch_operator(plan);
     let plan_has_aggregate = has_aggregate_operator(plan);
 
     let mut deduped: Vec<SubtreeTelemetry> = Vec::new();
@@ -675,7 +828,12 @@ pub fn collect_raw_query_telemetry(
         }
     }
 
-    if deduped.is_empty() && !plan_has_limit && !plan_has_aggregate && !root_state.unsupported {
+    if deduped.is_empty()
+        && !plan_has_limit
+        && !plan_has_aggregate
+        && !root_state.unsupported
+        && !root_state.incomplete
+    {
         let mut root_telem = root_state.telem;
         canonicalize_telemetry(&mut root_telem);
         if !root_telem.tables.is_empty() {
@@ -763,34 +921,12 @@ pub fn extract_live_query_experience(
     build_query_experience_from_raw_telemetry(&raw, query_name, featurizer, timestamp)
 }
 
-/// Convenience helper to record a completed query's physical execution plan into
-/// the shared `optd_core::lce::lce_global_state()` replay buffer.
-pub fn record_live_plan_telemetry(
-    plan: &Arc<dyn ExecutionPlan>,
-    query_name: &str,
-    root_row_count: usize,
-) -> bool {
-    let state = optd_core::lce::lce_global_state();
-    if let Some(estimator) = state.estimator() {
-        let featurizer = estimator.featurizer();
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let exp =
-            extract_live_query_experience(plan, query_name, featurizer, root_row_count, timestamp);
-        state.record_experience(exp)
-    } else {
-        false
-    }
-}
-
 /// Traverses the physical plan tree and appends discovered subtrees to `out`.
 pub fn collect_subtree_telemetry(
     plan: &Arc<dyn ExecutionPlan>,
     out: &mut Vec<SubtreeTelemetry>,
 ) -> SubtreeTelemetry {
-    let mut telem = collect_subtree_telemetry_inner(plan, out).telem;
+    let mut telem = collect_subtree_telemetry_inner(plan, out, false, None).telem;
     canonicalize_telemetry(&mut telem);
     telem
 }
@@ -798,32 +934,78 @@ pub fn collect_subtree_telemetry(
 fn collect_subtree_telemetry_inner(
     plan: &Arc<dyn ExecutionPlan>,
     out: &mut Vec<SubtreeTelemetry>,
+    ancestor_incomplete: bool,
+    resolver: Option<&TableNameResolver>,
 ) -> SubtreeState {
+    let any: &dyn std::any::Any = plan.as_ref();
+    let is_limit_or_fetch = plan.fetch().is_some()
+        || any.downcast_ref::<GlobalLimitExec>().is_some()
+        || any.downcast_ref::<LocalLimitExec>().is_some();
+    let node_incomplete = ancestor_incomplete || is_limit_or_fetch;
+
     let children = plan.children();
     let mut child_states = Vec::with_capacity(children.len());
     let mut current = SubtreeTelemetry::default();
-    for child in &children {
-        let cs = collect_subtree_telemetry_inner(child, out);
-        for t in &cs.telem.tables {
-            push_unique(&mut current.tables, t.clone());
+
+    let is_hash_join = any.downcast_ref::<HashJoinExec>().is_some();
+    let mut build_empty = false;
+    if is_hash_join && children.len() == 2 {
+        let left_state =
+            collect_subtree_telemetry_inner(children[0], out, node_incomplete, resolver);
+        build_empty = output_rows_or_zero(children[0]) == 0.0;
+        let right_state = collect_subtree_telemetry_inner(
+            children[1],
+            out,
+            node_incomplete || build_empty,
+            resolver,
+        );
+        for cs in [left_state, right_state] {
+            for t in &cs.telem.tables {
+                push_unique(&mut current.tables, t.clone());
+            }
+            for j in &cs.telem.joins {
+                push_unique(&mut current.joins, j.clone());
+            }
+            current
+                .predicates
+                .extend(cs.telem.predicates.iter().cloned());
+            child_states.push(cs);
         }
-        for j in &cs.telem.joins {
-            push_unique(&mut current.joins, j.clone());
+    } else {
+        for child in &children {
+            let cs = collect_subtree_telemetry_inner(child, out, node_incomplete, resolver);
+            for t in &cs.telem.tables {
+                push_unique(&mut current.tables, t.clone());
+            }
+            for j in &cs.telem.joins {
+                push_unique(&mut current.joins, j.clone());
+            }
+            current
+                .predicates
+                .extend(cs.telem.predicates.iter().cloned());
+            child_states.push(cs);
         }
-        current
-            .predicates
-            .extend(cs.telem.predicates.iter().cloned());
-        child_states.push(cs);
     }
 
     let unsupported = child_states.iter().any(|c| c.unsupported);
-    current.actual_rows = output_rows_or_zero(plan);
-    let any: &dyn std::any::Any = plan.as_ref();
+    let reported_rows = plan.metrics().and_then(|m| m.output_rows());
+    let has_rows_metric = reported_rows.is_some();
+    current.actual_rows = reported_rows.map(|r| r as f64).unwrap_or(0.0);
 
     if let Some(ds_exec) = any.downcast_ref::<DataSourceExec>() {
-        let columns = extract_datasource_state(ds_exec, plan.as_ref(), &mut current);
+        let (columns, resolved) =
+            extract_datasource_state(ds_exec, plan.as_ref(), &mut current, resolver);
+        let has_pushed_filter = (ds_exec.data_source().as_ref() as &dyn std::any::Any)
+            .downcast_ref::<FileScanConfig>()
+            .and_then(|fsc| fsc.file_source().filter())
+            .is_some();
         canonicalize_telemetry(&mut current);
-        let bare_idx = if !current.tables.is_empty() {
+        let bare_idx = if resolved
+            && has_rows_metric
+            && !node_incomplete
+            && !has_pushed_filter
+            && !current.tables.is_empty()
+        {
             let idx = out.len();
             out.push(current.clone());
             if current.predicates.is_empty() {
@@ -838,7 +1020,8 @@ fn collect_subtree_telemetry_inner(
             telem: current,
             columns,
             bare_scan_out_idx: bare_idx,
-            unsupported: false,
+            unsupported: !resolved,
+            incomplete: node_incomplete,
         };
     }
 
@@ -851,21 +1034,28 @@ fn collect_subtree_telemetry_inner(
                 columns: fallback_columns_from_schema(plan.schema().as_ref()),
                 bare_scan_out_idx: None,
                 unsupported: false,
+                incomplete: node_incomplete,
             });
         let had_preds_before = !current.predicates.is_empty();
-        extract_physical_predicates(
+        let fully_modeled = extract_physical_predicates(
             filter_exec.predicate(),
             &child.columns,
             &mut current.predicates,
             &mut current.joins,
         );
+        let filter_unsupported = unsupported || !fully_modeled;
+        let filter_incomplete = node_incomplete || child.incomplete;
         let columns = if let Some(proj) = filter_exec.projection() {
             project_column_origins(&child.columns, proj)
         } else {
             child.columns
         };
         canonicalize_telemetry(&mut current);
-        if !unsupported && !current.tables.is_empty() {
+        if has_rows_metric
+            && !filter_unsupported
+            && !filter_incomplete
+            && !current.tables.is_empty()
+        {
             if !had_preds_before
                 && !current.predicates.is_empty()
                 && current.tables.len() == 1
@@ -880,7 +1070,8 @@ fn collect_subtree_telemetry_inner(
             telem: current,
             columns,
             bare_scan_out_idx: None,
-            unsupported,
+            unsupported: filter_unsupported,
+            incomplete: filter_incomplete,
         };
     }
 
@@ -888,7 +1079,9 @@ fn collect_subtree_telemetry_inner(
         let mut iter = child_states.into_iter();
         let left = iter.next().expect("HashJoinExec left child");
         let mut right = iter.next().expect("HashJoinExec right child");
-        let join_unsupported = unsupported || join_exec.join_type != DFJoinType::Inner;
+        let mut join_unsupported = unsupported || join_exec.join_type != DFJoinType::Inner;
+        let join_incomplete =
+            node_incomplete || left.incomplete || (right.incomplete && !build_empty);
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
@@ -899,16 +1092,20 @@ fn collect_subtree_telemetry_inner(
                 format_physical_column(r_expr, &right.columns),
             ) {
                 push_canonical_join(&mut current.joins, lc, rc);
+            } else {
+                join_unsupported = true;
             }
         }
-        if let Some(jf) = &join_exec.filter {
-            extract_join_filter_features(
+        if let Some(jf) = &join_exec.filter
+            && !extract_join_filter_features(
                 jf,
                 &left.columns,
                 &right.columns,
                 &mut current.predicates,
                 &mut current.joins,
-            );
+            )
+        {
+            join_unsupported = true;
         }
 
         let columns = join_output_origins(
@@ -918,7 +1115,7 @@ fn collect_subtree_telemetry_inner(
             join_exec.projection.as_deref(),
         );
         canonicalize_telemetry(&mut current);
-        if !join_unsupported && !current.tables.is_empty() {
+        if has_rows_metric && !join_unsupported && !join_incomplete && !current.tables.is_empty() {
             out.push(current.clone());
         }
         return SubtreeState {
@@ -926,6 +1123,7 @@ fn collect_subtree_telemetry_inner(
             columns,
             bare_scan_out_idx: None,
             unsupported: join_unsupported,
+            incomplete: join_incomplete,
         };
     }
 
@@ -933,19 +1131,22 @@ fn collect_subtree_telemetry_inner(
         let mut iter = child_states.into_iter();
         let left = iter.next().expect("NestedLoopJoinExec left child");
         let mut right = iter.next().expect("NestedLoopJoinExec right child");
-        let join_unsupported = unsupported || *nlj_exec.join_type() != DFJoinType::Inner;
+        let mut join_unsupported = unsupported || *nlj_exec.join_type() != DFJoinType::Inner;
+        let join_incomplete = node_incomplete || left.incomplete || right.incomplete;
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
 
-        if let Some(jf) = nlj_exec.filter() {
-            extract_join_filter_features(
+        if let Some(jf) = nlj_exec.filter()
+            && !extract_join_filter_features(
                 jf,
                 &left.columns,
                 &right.columns,
                 &mut current.predicates,
                 &mut current.joins,
-            );
+            )
+        {
+            join_unsupported = true;
         }
 
         let columns = join_output_origins(
@@ -955,7 +1156,7 @@ fn collect_subtree_telemetry_inner(
             nlj_exec.projection().as_deref(),
         );
         canonicalize_telemetry(&mut current);
-        if !join_unsupported && !current.tables.is_empty() {
+        if has_rows_metric && !join_unsupported && !join_incomplete && !current.tables.is_empty() {
             out.push(current.clone());
         }
         return SubtreeState {
@@ -963,6 +1164,7 @@ fn collect_subtree_telemetry_inner(
             columns,
             bare_scan_out_idx: None,
             unsupported: join_unsupported,
+            incomplete: join_incomplete,
         };
     }
 
@@ -970,6 +1172,7 @@ fn collect_subtree_telemetry_inner(
         let mut iter = child_states.into_iter();
         let left = iter.next().expect("CrossJoinExec left child");
         let mut right = iter.next().expect("CrossJoinExec right child");
+        let join_incomplete = node_incomplete || left.incomplete || right.incomplete;
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
@@ -977,7 +1180,7 @@ fn collect_subtree_telemetry_inner(
         columns.extend(right.columns);
 
         canonicalize_telemetry(&mut current);
-        if !unsupported && !current.tables.is_empty() {
+        if has_rows_metric && !unsupported && !join_incomplete && !current.tables.is_empty() {
             out.push(current.clone());
         }
         return SubtreeState {
@@ -985,6 +1188,7 @@ fn collect_subtree_telemetry_inner(
             columns,
             bare_scan_out_idx: None,
             unsupported,
+            incomplete: join_incomplete,
         };
     }
 
@@ -1006,23 +1210,31 @@ fn collect_subtree_telemetry_inner(
             })
             .collect();
         let bare_idx = child_states.first().and_then(|c| c.bare_scan_out_idx);
+        let proj_incomplete = node_incomplete || child_states.iter().any(|c| c.incomplete);
         canonicalize_telemetry(&mut current);
         return SubtreeState {
             telem: current,
             columns,
             bare_scan_out_idx: bare_idx,
             unsupported,
+            incomplete: proj_incomplete,
         };
     }
 
     if is_passthrough_wrapper(any, plan.name()) && child_states.len() == 1 {
         let child = child_states.into_iter().next().unwrap();
+        let wrap_incomplete = node_incomplete || child.incomplete;
         canonicalize_telemetry(&mut current);
         return SubtreeState {
             telem: current,
             columns: child.columns,
-            bare_scan_out_idx: child.bare_scan_out_idx,
+            bare_scan_out_idx: if wrap_incomplete {
+                None
+            } else {
+                child.bare_scan_out_idx
+            },
             unsupported,
+            incomplete: wrap_incomplete,
         };
     }
 
@@ -1038,9 +1250,15 @@ fn collect_subtree_telemetry_inner(
         || any.downcast_ref::<AggregateExec>().is_some()
         || any.downcast_ref::<GlobalLimitExec>().is_some()
         || any.downcast_ref::<LocalLimitExec>().is_some();
+    let other_incomplete = node_incomplete || child_states.iter().any(|c| c.incomplete);
     canonicalize_telemetry(&mut current);
 
-    if !node_unsupported && !current.tables.is_empty() && is_significant_operator(plan) {
+    if has_rows_metric
+        && !node_unsupported
+        && !other_incomplete
+        && !current.tables.is_empty()
+        && is_significant_operator(plan)
+    {
         out.push(current.clone());
     }
 
@@ -1049,6 +1267,7 @@ fn collect_subtree_telemetry_inner(
         columns,
         bare_scan_out_idx: None,
         unsupported: node_unsupported,
+        incomplete: other_incomplete,
     }
 }
 
@@ -1060,6 +1279,13 @@ fn has_limit_operator(plan: &Arc<dyn ExecutionPlan>) -> bool {
         return true;
     }
     plan.children().iter().any(|c| has_limit_operator(c))
+}
+
+fn has_fetch_operator(plan: &Arc<dyn ExecutionPlan>) -> bool {
+    if plan.fetch().is_some() {
+        return true;
+    }
+    plan.children().iter().any(|c| has_fetch_operator(c))
 }
 
 fn has_aggregate_operator(plan: &Arc<dyn ExecutionPlan>) -> bool {
@@ -1207,49 +1433,44 @@ fn is_passthrough_wrapper(any: &dyn std::any::Any, name: &str) -> bool {
         || any.downcast_ref::<GlobalLimitExec>().is_some()
 }
 
-fn is_known_table(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    lce::STANDARD_BENCHMARK_ALIASES
-        .iter()
-        .any(|&(alias, tbl)| alias == lower || tbl == lower)
-}
-
 fn extract_datasource_state(
     ds_exec: &DataSourceExec,
     plan: &dyn ExecutionPlan,
     telem: &mut SubtreeTelemetry,
-) -> Vec<ColumnOrigin> {
+    resolver: Option<&TableNameResolver>,
+) -> (Vec<ColumnOrigin>, bool) {
     let mut table_name: Option<String> = None;
 
-    let ds_any: &dyn std::any::Any = ds_exec.data_source().as_ref();
-    if let Some(fsc) = ds_any.downcast_ref::<FileScanConfig>() {
-        for group in &fsc.file_groups {
-            if let Some(file) = group.files().first() {
-                let loc = file.object_meta.location.as_ref();
-                if let Some(stem) = Path::new(loc).file_stem().and_then(|s| s.to_str()) {
-                    table_name = Some(stem.to_string());
-                    break;
+    if let Some(resolver) = resolver {
+        let ds_any: &dyn std::any::Any = ds_exec.data_source().as_ref();
+        if let Some(fsc) = ds_any.downcast_ref::<FileScanConfig>() {
+            'outer: for group in &fsc.file_groups {
+                if let Some(file) = group.files().first() {
+                    let loc = file.object_meta.location.as_ref();
+                    if let Some(resolved) = resolver.resolve_file_location(loc) {
+                        table_name = Some(resolved.to_string());
+                        break 'outer;
+                    }
                 }
             }
-        }
-    }
-
-    if table_name.is_none() {
-        let one_line = format!("{}", displayable(plan).one_line());
-        for token in one_line.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if is_known_table(token) {
-                table_name = Some(token.to_string());
-                break;
+        } else if let Some(msc) = ds_any.downcast_ref::<MemorySourceConfig>() {
+            let ptr = Arc::as_ptr(&msc.original_schema()) as usize;
+            if let Some(resolved) = resolver.resolve_schema_ptr(ptr) {
+                table_name = Some(resolved.to_string());
             }
         }
     }
 
-    if let Some(ref tbl) = table_name {
+    let resolved = if let Some(ref tbl) = table_name {
         push_unique(&mut telem.tables, tbl.clone());
-    }
+        true
+    } else {
+        UNRESOLVED_TABLE_SCANS.fetch_add(1, Ordering::Relaxed);
+        false
+    };
 
     let schema = plan.schema();
-    schema
+    let cols = schema
         .fields()
         .iter()
         .map(|field| {
@@ -1261,7 +1482,8 @@ fn extract_datasource_state(
                 (table_name.clone(), fname.clone())
             }
         })
-        .collect()
+        .collect();
+    (cols, resolved)
 }
 
 fn fallback_columns_from_schema(
@@ -1405,7 +1627,7 @@ fn extract_join_filter_features(
     right_cols: &[ColumnOrigin],
     predicates: &mut Vec<Predicate>,
     joins: &mut Vec<String>,
-) {
+) -> bool {
     let filter_origins: Vec<ColumnOrigin> = jf
         .column_indices()
         .iter()
@@ -1421,7 +1643,7 @@ fn extract_join_filter_features(
             JoinSide::None => (None, format!("col_{}", ci.index)),
         })
         .collect();
-    extract_physical_predicates(jf.expression(), &filter_origins, predicates, joins);
+    extract_physical_predicates(jf.expression(), &filter_origins, predicates, joins)
 }
 
 fn try_extract_physical_or_in_list(
@@ -1481,20 +1703,71 @@ fn collect_or_branches<'a>(
     }
 }
 
+fn try_extract_physical_general_or(
+    expr: &Arc<dyn PhysicalExpr>,
+    origins: &[ColumnOrigin],
+) -> Option<Predicate> {
+    let mut leaves = Vec::new();
+    collect_or_branches(expr, &mut leaves);
+    if leaves.is_empty() {
+        return None;
+    }
+
+    let mut owner: Option<String> = None;
+    let mut encoded_branches = Vec::with_capacity(leaves.len());
+
+    for branch in leaves {
+        let mut branch_preds = Vec::new();
+        let mut branch_joins = Vec::new();
+        if !extract_physical_predicates(branch, origins, &mut branch_preds, &mut branch_joins)
+            || !branch_joins.is_empty()
+            || branch_preds.is_empty()
+        {
+            return None;
+        }
+        let mut encoded_preds = Vec::with_capacity(branch_preds.len());
+        for p in branch_preds {
+            let tbl = p
+                .column
+                .split('.')
+                .next()
+                .unwrap_or(p.column.as_str())
+                .to_string();
+            match &owner {
+                Some(existing) if existing != &tbl => return None,
+                None => owner = Some(tbl),
+                _ => {}
+            }
+            let mut map = HashMap::new();
+            map.insert("col".to_string(), PredicateValue::Str(p.column));
+            map.insert("op".to_string(), PredicateValue::Str(p.operator));
+            map.insert("val".to_string(), p.value);
+            encoded_preds.push(PredicateValue::Dict(map));
+        }
+        encoded_branches.push(PredicateValue::List(encoded_preds));
+    }
+
+    Some(Predicate {
+        column: owner?,
+        operator: "or".to_string(),
+        value: PredicateValue::List(encoded_branches),
+    })
+}
+
 fn extract_physical_predicates(
     expr: &Arc<dyn PhysicalExpr>,
     origins: &[ColumnOrigin],
     predicates: &mut Vec<Predicate>,
     joins: &mut Vec<String>,
-) {
+) -> bool {
     let any: &dyn std::any::Any = expr.as_ref();
 
     if let Some(bin) = any.downcast_ref::<BinaryExpr>() {
         match *bin.op() {
             DFLogicalOp::And => {
-                extract_physical_predicates(bin.left(), origins, predicates, joins);
-                extract_physical_predicates(bin.right(), origins, predicates, joins);
-                return;
+                let l_ok = extract_physical_predicates(bin.left(), origins, predicates, joins);
+                let r_ok = extract_physical_predicates(bin.right(), origins, predicates, joins);
+                return l_ok && r_ok;
             }
             DFLogicalOp::Or => {
                 if let Some((column, values)) = try_extract_physical_or_in_list(expr, origins) {
@@ -1503,8 +1776,13 @@ fn extract_physical_predicates(
                         operator: "in".to_string(),
                         value: PredicateValue::List(values),
                     });
+                    return true;
                 }
-                return;
+                if let Some(or_pred) = try_extract_physical_general_or(expr, origins) {
+                    predicates.push(or_pred);
+                    return true;
+                }
+                return false;
             }
             DFLogicalOp::Eq => {
                 if let (Some(c1), Some(c2)) = (
@@ -1512,7 +1790,7 @@ fn extract_physical_predicates(
                     format_physical_column(bin.right(), origins),
                 ) {
                     push_canonical_join(joins, c1, c2);
-                    return;
+                    return true;
                 }
             }
             DFLogicalOp::LikeMatch
@@ -1523,21 +1801,21 @@ fn extract_physical_predicates(
                     format_physical_column(bin.left(), origins),
                     unwrap_physical_literal(bin.right()),
                 ) {
-                    let op_str = if matches!(
-                        *bin.op(),
-                        DFLogicalOp::NotLikeMatch | DFLogicalOp::NotILikeMatch
-                    ) {
-                        "not_like"
-                    } else {
-                        "like"
+                    let op_str = match *bin.op() {
+                        DFLogicalOp::LikeMatch => "like",
+                        DFLogicalOp::NotLikeMatch => "not_like",
+                        DFLogicalOp::ILikeMatch => "ilike",
+                        DFLogicalOp::NotILikeMatch => "not_ilike",
+                        _ => unreachable!(),
                     };
                     predicates.push(Predicate {
                         column: col,
                         operator: op_str.to_string(),
                         value: val,
                     });
+                    return true;
                 }
-                return;
+                return false;
             }
             _ => {}
         }
@@ -1587,7 +1865,7 @@ fn extract_physical_predicates(
                     ">="
                 }
             }
-            _ => return,
+            _ => return false,
         };
 
         if let (Some(column), Some(value)) = (col_opt, val_opt) {
@@ -1596,8 +1874,9 @@ fn extract_physical_predicates(
                 operator: op_str.to_string(),
                 value,
             });
+            return true;
         }
-        return;
+        return false;
     }
 
     if let Some(in_list) = any.downcast_ref::<InListExpr>() {
@@ -1614,9 +1893,10 @@ fn extract_physical_predicates(
                     },
                     value: PredicateValue::List(values),
                 });
+                return true;
             }
         }
-        return;
+        return false;
     }
 
     if let Some(like_expr) = any.downcast_ref::<LikeExpr>() {
@@ -1624,17 +1904,20 @@ fn extract_physical_predicates(
             format_physical_column(like_expr.expr(), origins),
             unwrap_physical_literal(like_expr.pattern()),
         ) {
+            let op_str = match (like_expr.negated(), like_expr.case_insensitive()) {
+                (false, false) => "like",
+                (true, false) => "not_like",
+                (false, true) => "ilike",
+                (true, true) => "not_ilike",
+            };
             predicates.push(Predicate {
                 column,
-                operator: if like_expr.negated() {
-                    "not_like".to_string()
-                } else {
-                    "like".to_string()
-                },
+                operator: op_str.to_string(),
                 value,
             });
+            return true;
         }
-        return;
+        return false;
     }
 
     if let Some(is_null) = any.downcast_ref::<IsNullExpr>() {
@@ -1644,8 +1927,9 @@ fn extract_physical_predicates(
                 operator: "is_null".to_string(),
                 value: PredicateValue::Null,
             });
+            return true;
         }
-        return;
+        return false;
     }
 
     if let Some(is_not_null) = any.downcast_ref::<IsNotNullExpr>() {
@@ -1655,8 +1939,9 @@ fn extract_physical_predicates(
                 operator: "is_not_null".to_string(),
                 value: PredicateValue::Null,
             });
+            return true;
         }
-        return;
+        return false;
     }
 
     if let Some(not_expr) = any.downcast_ref::<NotExpr>()
@@ -1676,8 +1961,11 @@ fn extract_physical_predicates(
                 },
                 value: PredicateValue::List(values),
             });
+            return true;
         }
     }
+
+    false
 }
 
 #[cfg(test)]
@@ -1782,7 +2070,8 @@ mod tests {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 5);
 
-        let raw = collect_raw_query_telemetry(&physical, total_rows);
+        let resolver = TableNameResolver::from_session(&session).await;
+        let raw = collect_raw_query_telemetry_with_resolver(&physical, total_rows, Some(&resolver));
         assert!(
             !raw.subtrees.is_empty(),
             "expected non-empty telemetry subtrees"
@@ -1884,7 +2173,8 @@ mod tests {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(total_rows, 3);
 
-        let raw = collect_raw_query_telemetry(&physical, total_rows);
+        let resolver = TableNameResolver::from_session(&session).await;
+        let raw = collect_raw_query_telemetry_with_resolver(&physical, total_rows, Some(&resolver));
         let join_sub = raw
             .subtrees
             .iter()
@@ -1978,15 +2268,20 @@ mod tests {
         let meta = populate_sample_context_from_session(&session, &tables, 100)
             .await
             .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
         let runner = OptdRunner::new(session);
         let sql = "SELECT t.id, ci.role_id FROM title t \
                    JOIN cast_info ci ON t.id = ci.movie_id \
                    WHERE t.production_year > 2000";
 
-        lce_global_state().set_estimator(None);
-        set_use_lce(false);
+        optd_core::lce::lce_global_state().set_estimator(None);
+        optd_core::lce::set_use_lce(false);
         let exec = runner.plan_and_execute_sql(sql).await.unwrap();
-        let raw = collect_raw_query_telemetry(&exec.physical_plan, exec.row_count);
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
 
         for kind in [LceModelKind::MscnSampleBm, LceModelKind::Jgmp] {
             let mut trainer = OnlineLceTrainer::new(
@@ -2155,15 +2450,20 @@ mod tests {
         let meta = populate_sample_context_from_session(&session, &tables, 100)
             .await
             .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
         let runner = OptdRunner::new(session);
         let sql = "SELECT u.user_pk, o.order_pk FROM users u \
                    JOIN orders o ON u.user_pk = o.buyer_id \
                    WHERE u.age > 30";
 
-        lce_global_state().set_estimator(None);
-        set_use_lce(false);
+        optd_core::lce::lce_global_state().set_estimator(None);
+        optd_core::lce::set_use_lce(false);
         let exec = runner.plan_and_execute_sql(sql).await.unwrap();
-        let raw = collect_raw_query_telemetry(&exec.physical_plan, exec.row_count);
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
 
         for kind in [LceModelKind::MscnSampleBm, LceModelKind::Jgmp] {
             let mut trainer = OnlineLceTrainer::new(
@@ -2309,11 +2609,485 @@ mod tests {
             .await
             .unwrap();
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        let raw = collect_raw_query_telemetry(&plan, rows);
+        let resolver = TableNameResolver::from_session(&session).await;
+        let raw = collect_raw_query_telemetry_with_resolver(&plan, rows, Some(&resolver));
         assert!(
             raw.subtrees.iter().all(|s| s.tables.len() < 2),
             "non-inner join subtree must not be emitted into SPJ telemetry: {:?}",
             raw.subtrees
         );
+    }
+
+    async fn setup_label_correctness_fixture(
+        disable_dyn_filters: bool,
+    ) -> (
+        tempfile::TempDir,
+        crate::runner::OptdRunner,
+        TableNameResolver,
+    ) {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::SessionConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // dim(id, a): 100 rows, id = 0..100, a = id
+        let dim_path = dir.path().join("dim.parquet");
+        let dim_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+        ]));
+        let dim_ids: Vec<i64> = (0..100).collect();
+        let dim_batch = RecordBatch::try_new(
+            dim_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(dim_ids.clone())),
+                Arc::new(Int64Array::from(dim_ids)),
+            ],
+        )
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(&dim_path).unwrap(), dim_schema, None)
+                .unwrap();
+        w.write(&dim_batch).unwrap();
+        w.close().unwrap();
+
+        // fact(dim_id, b): 100,000 rows sorted on dim_id (0..100, 1000 rows each),
+        // b = row_idx % 10 (so b > 4 matches 50,000 rows), small row groups (1000 rows).
+        let fact_path = dir.path().join("fact.parquet");
+        let fact_schema = Arc::new(Schema::new(vec![
+            Field::new("dim_id", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let mut fw = ArrowWriter::try_new(
+            std::fs::File::create(&fact_path).unwrap(),
+            fact_schema.clone(),
+            None,
+        )
+        .unwrap();
+        for dim_id in 0..100i64 {
+            let d_col = vec![dim_id; 1000];
+            let b_col: Vec<i64> = (0..1000i64).map(|i| i % 10).collect();
+            let batch = RecordBatch::try_new(
+                fact_schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(d_col)),
+                    Arc::new(Int64Array::from(b_col)),
+                ],
+            )
+            .unwrap();
+            fw.write(&batch).unwrap();
+            fw.flush().unwrap();
+        }
+        fw.close().unwrap();
+
+        let mut cfg = SessionConfig::new()
+            .with_information_schema(true)
+            .with_option_extension(crate::config::OptdExtensionConfig::default());
+        if disable_dyn_filters {
+            cfg = disable_dynamic_filters(cfg);
+        }
+        let session = SessionContext::new_with_config(cfg);
+        crate::setup::register_parquet_tables_from_dir(&session, &["dim", "fact"], dir.path())
+            .await
+            .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+        (dir, runner, resolver)
+    }
+
+    #[tokio::test]
+    async fn test_telemetry_label_correctness_and_unmodeled_predicates() {
+        let (_dir, runner, resolver) = setup_label_correctness_fixture(true).await;
+
+        // 1. fact LIMIT 5 -> no `fact` subplan recorded
+        let exec = runner
+            .plan_and_execute_sql("SELECT dim_id, b FROM fact LIMIT 5")
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        assert!(
+            raw.subtrees.is_empty(),
+            "LIMIT 5 must not record any fact subplan label, got: {:?}",
+            raw.subtrees
+        );
+
+        // 2. fact WHERE b > 4 LIMIT 5 -> no `fact, b > 4` subplan recorded
+        let exec = runner
+            .plan_and_execute_sql("SELECT dim_id, b FROM fact WHERE b > 4 LIMIT 5")
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        assert!(
+            raw.subtrees.is_empty(),
+            "WHERE b > 4 LIMIT 5 must not record any subplan label, got: {:?}",
+            raw.subtrees
+        );
+
+        // 3. dim JOIN fact WHERE a = 7 AND b > 4 -> never record fact, b > 4 as < 50,000
+        let exec = runner
+            .plan_and_execute_sql(
+                "SELECT fact.b FROM dim JOIN fact ON dim.id = fact.dim_id WHERE dim.a = 7 AND fact.b > 4",
+            )
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        for s in &raw.subtrees {
+            if s.tables == vec!["fact".to_string()] && !s.predicates.is_empty() {
+                assert!(
+                    (s.actual_rows - 50_000.0).abs() < 1.0,
+                    "fact WHERE b > 4 must be 50,000 (or absent), got: {:?}",
+                    s
+                );
+            }
+        }
+
+        // 4. Empty build side -> probe side fact subplan must NOT be recorded
+        let exec = runner
+            .plan_and_execute_sql(
+                "SELECT fact.b FROM dim JOIN fact ON dim.id = fact.dim_id WHERE dim.a = -1 AND fact.b > 4",
+            )
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        for s in &raw.subtrees {
+            if s.tables == vec!["fact".to_string()] {
+                panic!(
+                    "unread probe-side fact subplan must not be recorded on empty build side: {:?}",
+                    s
+                );
+            }
+        }
+
+        // 5. Cross-column OR: fact WHERE b = 1 OR dim_id > 90 -> NOT recorded as plain `fact`
+        let exec = runner
+            .plan_and_execute_sql("SELECT dim_id, b FROM fact WHERE b = 1 OR dim_id > 90")
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        for s in &raw.subtrees {
+            if s.tables == vec!["fact".to_string()] && s.predicates.is_empty() {
+                panic!(
+                    "filtered fact (OR) must not be recorded as unfiltered plain fact: {:?}",
+                    s
+                );
+            }
+        }
+
+        // 6. Arithmetic predicate: fact WHERE b + dim_id = 3 -> NOT recorded as plain `fact`
+        let exec = runner
+            .plan_and_execute_sql("SELECT dim_id, b FROM fact WHERE b + dim_id = 3")
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        for s in &raw.subtrees {
+            if s.tables == vec!["fact".to_string()] {
+                panic!(
+                    "unmodeled arithmetic predicate must not record fact subplan: {:?}",
+                    s
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_core_and_telemetry_signature_parity_for_ilike_and_or() {
+        use datafusion::arrow::array::{Int64Array, StringArray};
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::SessionConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("items.parquet");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("kind", DataType::Int64, false),
+            Field::new("label", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+                Arc::new(StringArray::from(vec!["Alpha", "beta", "GAMMA", "delta"])),
+            ],
+        )
+        .unwrap();
+        let mut w =
+            ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig::default()),
+        );
+        let session = SessionContext::new_with_config(cfg);
+        crate::setup::register_parquet_tables_from_dir(&session, &["items"], dir.path())
+            .await
+            .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+
+        for sql in [
+            "SELECT id FROM items WHERE label ILIKE 'al%'",
+            "SELECT id FROM items WHERE label NOT ILIKE 'al%'",
+            "SELECT id FROM items WHERE kind = 10 OR label = 'beta'",
+        ] {
+            let exec = runner.plan_and_execute_sql(sql).await.unwrap();
+            let raw = collect_raw_query_telemetry_with_resolver(
+                &exec.physical_plan,
+                exec.row_count,
+                Some(&resolver),
+            );
+            assert!(
+                !raw.subtrees.is_empty(),
+                "expected telemetry subtrees for query: {sql}"
+            );
+            let telem_sub = raw
+                .subtrees
+                .iter()
+                .find(|s| !s.predicates.is_empty())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected predicate subtree for {sql}, got {:?}",
+                        raw.subtrees
+                    )
+                });
+            let (telem_sig, _) = crate::lce_benchmark::canonical_resolved_signature(
+                &telem_sub.tables,
+                &telem_sub.joins,
+                &telem_sub.predicates,
+            );
+
+            let mut core_sigs = Vec::new();
+            use optd_core::Relation;
+            if let Some(root) = exec.planned_query.query.root() {
+                let mut stack = vec![root];
+                let mut visited = HashSet::new();
+                while let Some(op) = stack.pop() {
+                    if !visited.insert(op) {
+                        continue;
+                    }
+                    let feats =
+                        optd_core::lce::LceFeatureExtractor::extract(op, &exec.planned_query.query);
+                    if !feats.unsupported
+                        && !feats.tables.is_empty()
+                        && !feats.predicates.is_empty()
+                    {
+                        let (sig, _) = crate::lce_benchmark::canonical_resolved_signature(
+                            &feats.tables,
+                            &feats.joins,
+                            &feats.predicates,
+                        );
+                        core_sigs.push(sig);
+                    }
+                    for child in op.get(&exec.planned_query.query).inputs() {
+                        stack.push(child);
+                    }
+                }
+            }
+            assert!(
+                core_sigs.contains(&telem_sig),
+                "signature mismatch for `{sql}`: telemetry={telem_sig}, core={core_sigs:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_name_resolver_uses_registered_names_for_parquet_and_memtable() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::{ParquetReadOptions, SessionConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "amount",
+            DataType::Int64,
+            false,
+        )]));
+        let write_pq = |path: &Path, vals: Vec<i64>| {
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vals))])
+                    .unwrap();
+            let mut w =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema.clone(), None)
+                    .unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        };
+
+        // 1. Directory table `multi_sales` with part-0.parquet and part-1.parquet.
+        let multi_dir = dir.path().join("multi_dir");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        write_pq(&multi_dir.join("part-0.parquet"), vec![1, 2, 3]);
+        write_pq(&multi_dir.join("part-1.parquet"), vec![4, 5]);
+
+        // 2. Single file table `single_sales` backed by part-0.parquet.
+        let single_file = dir.path().join("part-0.parquet");
+        write_pq(&single_file, vec![10, 20]);
+
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig::default()),
+        );
+        let session = SessionContext::new_with_config(cfg);
+        session
+            .register_parquet(
+                "multi_sales",
+                multi_dir.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .register_parquet(
+                "single_sales",
+                single_file.to_str().unwrap(),
+                ParquetReadOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        // 3. In-memory table `mem_sales` with its own schema Arc.
+        let mem_schema = Arc::new(Schema::new(vec![Field::new(
+            "amount",
+            DataType::Int64,
+            false,
+        )]));
+        let mem_batch = RecordBatch::try_new(
+            mem_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![100, 200, 300]))],
+        )
+        .unwrap();
+        let mem_table = MemTable::try_new(mem_schema, vec![vec![mem_batch]]).unwrap();
+        session
+            .register_table("mem_sales", Arc::new(mem_table))
+            .unwrap();
+
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+
+        for (tbl, expected_rows) in [
+            ("multi_sales", 5.0),
+            ("single_sales", 2.0),
+            ("mem_sales", 3.0),
+        ] {
+            let exec = runner
+                .plan_and_execute_sql(&format!("SELECT amount FROM {tbl}"))
+                .await
+                .unwrap();
+            let raw = collect_raw_query_telemetry_with_resolver(
+                &exec.physical_plan,
+                exec.row_count,
+                Some(&resolver),
+            );
+            assert!(
+                raw.subtrees
+                    .iter()
+                    .any(|s| s.tables == vec![tbl.to_string()]
+                        && (s.actual_rows - expected_rows).abs() < 1e-6),
+                "expected {tbl} with {expected_rows} rows, got: {:?}",
+                raw.subtrees
+            );
+            assert!(
+                raw.subtrees
+                    .iter()
+                    .all(|s| !s.tables.iter().any(|t| t == "part-0")),
+                "must never record file stem `part-0` for {tbl}: {:?}",
+                raw.subtrees
+            );
+        }
+
+        // 4. Without resolver, scan is skipped and unresolved_table_scans() increments.
+        let before = unresolved_table_scans();
+        let exec = runner
+            .plan_and_execute_sql("SELECT amount FROM single_sales")
+            .await
+            .unwrap();
+        let raw_unresolved = collect_raw_query_telemetry(&exec.physical_plan, exec.row_count);
+        assert!(raw_unresolved.subtrees.is_empty());
+        assert!(unresolved_table_scans() > before);
+    }
+
+    #[test]
+    fn test_online_trainer_reservoir_history_is_bounded() {
+        let _guard = lce_test_lock().blocking_lock();
+        let capacity = 10usize;
+        let interval = 10usize;
+        let mut trainer = OnlineLceTrainer::new(
+            LceModelKind::MscnSampleBm,
+            vec!["items".to_string()],
+            Arc::new(SampleContext::default()),
+            HashMap::new(),
+            capacity,
+            interval,
+        );
+        trainer.hidden_size = 16;
+        trainer.num_layers = 1;
+
+        let mut retrained_count = 0usize;
+        for i in 0..(capacity * 3) {
+            let raw = RawQueryTelemetry {
+                subtrees: vec![SubtreeTelemetry {
+                    tables: vec!["items".to_string()],
+                    joins: vec![],
+                    predicates: vec![Predicate {
+                        column: "items.k".to_string(),
+                        operator: "=".to_string(),
+                        value: PredicateValue::Int(i as i64),
+                    }],
+                    actual_rows: (i + 1) as f64,
+                }],
+                plan_has_limit: false,
+            };
+            let res = trainer
+                .ingest_raw_telemetry(&format!("q{i}"), raw, 1, 0.001, 4)
+                .unwrap();
+            assert!(
+                trainer.raw_reservoir.len() <= capacity,
+                "reservoir exceeded capacity {capacity}: {}",
+                trainer.raw_reservoir.len()
+            );
+            if res.is_some() {
+                retrained_count += 1;
+            }
+        }
+        assert_eq!(trainer.raw_reservoir.len(), capacity);
+        assert_eq!(retrained_count, 3);
+        optd_core::lce::lce_global_state().set_estimator(None);
+        optd_core::lce::set_use_lce(false);
     }
 }

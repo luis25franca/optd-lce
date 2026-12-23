@@ -192,6 +192,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let mut config = SessionConfig::new()
             .with_information_schema(true)
             .with_option_extension(optd_config);
+        #[cfg(feature = "lce")]
+        if args.lce_online {
+            config = optd_datafusion::telemetry::disable_dynamic_filters(config);
+        }
         if let Some(target_partitions) = args.target_partitions {
             config = config.with_target_partitions(target_partitions);
         }
@@ -257,7 +261,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 )
                 .await
                 .map_err(|e| format!("failed to sample tables for --lce-online: {e}"))?;
-                let trainer = optd_datafusion::telemetry::OnlineLceTrainer::new(
+                let resolver =
+                    optd_datafusion::telemetry::TableNameResolver::from_session(&session).await;
+                let mut trainer = optd_datafusion::telemetry::OnlineLceTrainer::new(
                     kind,
                     tables.clone(),
                     meta.sample_context,
@@ -265,7 +271,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     100_000,
                     args.lce_retrain_interval.max(1),
                 )
-                .with_table_row_counts(meta.table_row_counts);
+                .with_table_row_counts(meta.table_row_counts)
+                .with_table_name_resolver(resolver);
+                // TODO: DataFusion Parquet registration does not carry PK/FK metadata.
+                // Once `optd`'s catalog schema/DDL populates PK/FK constraints automatically,
+                // replace these demo-dataset helpers with `OnlineLceTrainer::with_catalog_constraints`.
+                if args.job {
+                    let (pks, fks) = optd_datafusion::setup::key_constraint_pairs(
+                        &optd_datafusion::setup::job_key_constraints(),
+                    );
+                    trainer = trainer.with_constraints(pks, fks);
+                } else if args.tpch {
+                    let (pks, fks) = optd_datafusion::setup::key_constraint_pairs(
+                        &optd_datafusion::setup::tpch_key_constraints(),
+                    );
+                    trainer = trainer.with_constraints(pks, fks);
+                }
                 eprintln!(
                     "[lce-online] enabled ({:?}) on {} table(s), retrain every {} queries, epochs={}",
                     kind,
