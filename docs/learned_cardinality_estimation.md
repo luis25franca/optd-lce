@@ -10,8 +10,8 @@ training or inference).
 
 - `optd-core`: feature `lce` is **optional** (off by default, keeping standalone core builds
   lightweight and Miri-compatible).
-- `optd-datafusion`: feature `lce` is **enabled by default** and enables `optd-core/lce`.
-  Disable it at compile time with `--no-default-features` or at runtime with
+- `optd-datafusion`: feature `lce` is **optional** (off by default). Enable it with
+  `--features lce` (which also enables `optd-core/lce`). Disable at runtime with
   `set_use_lce(false)` / `OPTD_USE_LCE=0`.
 
 ## Crate and Module Layout
@@ -189,12 +189,13 @@ log-cardinality space with AdamW:
    to match `LceFeatureExtractor`, and emitting `(tables, joins, predicates, actual_rows)` for
    SPJ inner-join subtrees while excluding non-inner joins, `AggregateExec`, and limit
    ancestors (valid child subtrees underneath them are still collected).
-3. **Training (`OnlineLceTrainer`):** Builds a cold-start MSCN (`sample_bitmap = true`,
-   `feat_onlyseen_preds = false`, `sample_bitmap_num = 16`, `query_mask_p = 0.20`) or JGMP
-   (`jgmp_bitmap_size = 16`, exact `table_row_counts`, optional catalog PK/FK constraints)
-   model from `ReservoirReplayBuffer` using pure in-memory featurizer construction,
-   fine-tunes via `fine_tune_from_replay`, and installs the trained estimator in
-   `optd_core::lce::lce_global_state()`.
+3. **Training (`OnlineLceTrainer`):** Maintains a bounded Algorithm R reservoir
+   (`raw_reservoir`, capped at `capacity`), builds a cold-start MSCN
+   (`sample_bitmap = true`, `feat_onlyseen_preds = false`, `sample_bitmap_num = 16`,
+   `query_mask_p = 0.20`) or JGMP (`jgmp_bitmap_size = 16`, exact `table_row_counts`,
+   catalog PK/FK constraints) model from `ReservoirReplayBuffer` using pure in-memory
+   featurizer construction, runs periodic retraining on the bounded reservoir snapshot, and
+   installs the trained estimator in `optd_core::lce::lce_global_state()`.
 
 ### Offline QueryRep Training
 
@@ -216,7 +217,7 @@ of the available queries (skipping CV) and save self-describing JSON checkpoints
 `featurizer_cfg`, `fallback_unseen`, `check_experience`, and the embedded `SampleContext`:
 
 ```sh
-cargo run --release -p optd-datafusion --bin lce-benchmark -- \
+cargo run --release -p optd-datafusion --features lce --bin lce-benchmark -- \
   --dataset job \
   --epochs 100 \
   --batch-size 32 \
@@ -224,6 +225,9 @@ cargo run --release -p optd-datafusion --bin lce-benchmark -- \
   --strategies mscn_sample_bm,jgmp \
   --train-and-save target/lce-models/job
 ```
+
+Checkpoints use format version `2` (which reserves ID `0` as `UNKNOWN_ID` in JGMP); older
+checkpoints are rejected with a clear version-mismatch error and must be retrained.
 
 Reload saved checkpoints via `CardinalityEstimator::load_checkpoint(path)` or by pointing
 `OPTD_LCE_MODEL_PATH` at the saved `.json` file (`BitmapType::None` preserves the saved
@@ -239,7 +243,7 @@ directly in the interactive SQL REPL (as well as `-c` and `-f`).
 Pass `--lce-model <PATH>` (or set `OPTD_LCE_MODEL_PATH=<PATH>`):
 
 ```sh
-cargo run --release -p optd-datafusion --bin optd-cli -- \
+cargo run --release -p optd-datafusion --features lce --bin optd-cli -- \
   --job \
   --lce-model target/lce-models/job/mscn_sample_bm_job.json
 ```
@@ -248,7 +252,7 @@ Equivalent using the environment variable:
 
 ```sh
 OPTD_LCE_MODEL_PATH=target/lce-models/job/jgmp_job.json \
-  cargo run --release -p optd-datafusion --bin optd-cli -- --job
+  cargo run --release -p optd-datafusion --features lce --bin optd-cli -- --job
 ```
 
 `is_lce_active()` / `is_lce_active_for()` lazily load `OPTD_LCE_MODEL_PATH` once via
@@ -264,7 +268,7 @@ Start `optd-cli` with `--lce-online` to reservoir-sample all registered tables i
 periodically retrain and install the updated model:
 
 ```sh
-cargo run --release -p optd-datafusion --bin optd-cli -- \
+cargo run --release -p optd-datafusion --features lce --bin optd-cli -- \
   --job \
   --lce-online \
   --lce-online-model mscn \
@@ -313,7 +317,7 @@ Use `just setup job` / `just setup tpch` to populate the standard fixture direct
 5-fold grouped cross-validation on all 113 JOB queries (default CV setup):
 
 ```sh
-cargo run --release -p optd-datafusion --bin lce-benchmark -- \
+cargo run --release -p optd-datafusion --features lce --bin lce-benchmark -- \
   --dataset job \
   --folds 5 \
   --split grouped \
@@ -322,14 +326,15 @@ cargo run --release -p optd-datafusion --bin lce-benchmark -- \
   --lr 0.0005 \
   --memory-limit-mb 2048 \
   --timeout-secs 60 \
-  --strategies v1_default,mscn_sample_bm,jgmp
+  --repeat 3 \
+  --strategies v1_default,v1_light,mscn_sample_bm,jgmp
 ```
 
 Offline transfer evaluation (train on `joblight_train`, evaluate on all 113 JOB queries,
 unseen fallback disabled):
 
 ```sh
-cargo run --release -p optd-datafusion --bin lce-benchmark -- \
+cargo run --release -p optd-datafusion --features lce --bin lce-benchmark -- \
   --dataset job \
   --train-json-dir queries_json/joblight_train \
   --train-samples 30000 \
@@ -339,41 +344,58 @@ cargo run --release -p optd-datafusion --bin lce-benchmark -- \
   --lr 0.001 \
   --memory-limit-mb 2048 \
   --timeout-secs 60 \
-  --strategies v1_default,mscn_sample_bm,jgmp
+  --repeat 3 \
+  --strategies v1_default,v1_light,mscn_sample_bm,jgmp
 ```
 
-### Summary of JOB Results (113 Queries, 2 GB Memory Pool, 60s Timeout)
+### Summary of JOB Results (113 Queries, 2 GB Memory Pool, 60s Timeout, 3 Repeats)
 
-| Strategy | Training Setup | OK / F / T | Train | Opt | Exec | E2E (Opt+Exec) | Common-OK Exec | Q50 | Q90 | Q95 | Qmax | LCE Hit% |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `v1_default` | Analytical baseline | 109/4/0 | 0.00s | 151.64s | **13.16s** | 164.80s | **13.16s** *(109)* | 6.67 | 3,783 | 30,573 | 13.35M | n/a |
-| `mscn_sample_bm` | 5-fold grouped CV (100 ep) | **113/0/0** | 107.03s | **52.05s** | 14.82s | **66.86s** | 14.17s *(109)* | **2.73** | 402 | 3,066 | **3.88M** | 100.0% |
-| `jgmp` | 5-fold grouped CV (100 ep) | **113/0/0** | 284.63s | 89.70s | 16.86s | 106.56s | 16.15s *(109)* | 2.80 | **111** | **473** | 7.31M | 100.0% |
-| `mscn_sample_bm` | `joblight_train` (50 ep) -> JOB | 111/2/0 | 27.42s | 83.16s | 19.02s | 102.18s | 17.45s *(106)* | 32.88 | 239,654 | 725,427 | 11.58M | 100.0% |
-| `jgmp` | `joblight_train` (50 ep) -> JOB | 108/5/0 | 375.34s | 88.15s | 30.68s | 118.83s | 29.36s *(106)* | 10.97 | 2,505 | 16,549 | 5.56M | 100.0% |
+All strategies below were run with dynamic filters disabled for reference label collection,
+catalog-declared JOB PK/FK constraints, reserved `UNKNOWN_ID = 0` (checkpoint version `2`),
+rotated strategy order across 3 repeats (timings report median `[min, max]`), and Q-errors
+computed strictly from optimizer-recorded estimates on the shared reference subset of
+**1,733 / 1,767 (98.1%)** complete subplans.
 
-Note: In the offline `joblight_train -> JOB` run above, `v1_default` reported `107/4/2`
-(two 60s timeouts alongside the 4 OOMs), giving a 106-query Common-OK subset (`v1_default`
-Opt `74.14s`, Exec `16.03s`, E2E `90.18s`; `mscn_sample_bm` Opt `43.42s`, Exec `17.45s`;
-`jgmp` Opt `50.57s`, Exec `29.36s`).
+#### 5-Fold Grouped CV (`target/lce-benchmark/job-cv/report.json`)
+
+| Strategy | OK/F/T | Train | Opt median `[min, max]` | Exec median `[min, max]` | E2E median | Common-OK Exec *(109)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v1_default` | 109/4/0 | 0.00s | 187.40s `[184.30, 200.02]` | 17.25s `[17.01, 17.42]` | 204.65s | 17.42s | 3.88 | 3,354 | 30,045 | 2.03M | 1,733/1,767 | n/a | `(0, 0, 0)` |
+| `v1_light` | 109/4/0 | 0.00s | 74.26s `[72.01, 77.07]` | **16.35s** `[15.59, 16.67]` | 90.61s | **16.35s** | 3.75 | 3,289 | 26,806 | 1.13M | 1,733/1,767 | 96.5% | `(0, 0, 0)` |
+| `mscn_sample_bm` | **113/0/0** | 109.29s | **69.48s** `[69.04, 70.03]` | 17.12s `[16.57, 17.53]` | **86.57s** | 17.09s | **1.33** | 39.31 | 261.89 | 287K | 1,733/1,767 | 100.0% | `(0, 22,875, 126)` |
+| `jgmp` | **113/0/0** | 254.18s | 90.12s `[87.59, 90.57]` | 17.16s `[17.08, 18.42]` | 107.28s | 17.79s | 1.49 | **26.63** | **122.07** | **31.3K** | 1,733/1,767 | 100.0% | `(0, 22,888, 0)` |
+
+#### Offline Transfer: `joblight_train` (50 ep) -> JOB (`target/lce-benchmark/job-offline/report.json`)
+
+| Strategy | OK/F/T | Train | Opt median `[min, max]` | Exec median `[min, max]` | E2E median | Common-OK Exec *(109)* | Q50 | Q90 | Q95 | Qmax | Coverage | Hit% | Unseen `(t, j, p)` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v1_default` | 109/4/0 | 0.00s | 184.10s `[91.77, 188.59]` | 18.99s `[16.22, 19.45]` | 200.32s | 18.99s | 3.88 | 3,354 | 30,045 | 2.03M | 1,733/1,767 | n/a | `(0, 0, 0)` |
+| `v1_light` | 109/4/0 | 0.00s | 74.16s `[74.02, 76.42]` | **16.53s** `[15.59, 18.47]` | **92.48s** | **18.47s** | **3.75** | 3,289 | 26,806 | 1.13M | 1,733/1,767 | 96.5% | `(0, 0, 0)` |
+| `mscn_sample_bm` | **113/0/0** | 28.65s | **65.86s** `[56.87, 73.86]` | 20.26s `[17.20, 36.17]` | 93.04s | 19.66s | 69.95 | 232,848 | 790,926 | 14.06M | 1,733/1,767 | 100.0% | `(0, 840,788, 463,006)` |
+| `jgmp` | **113/0/0** | 305.68s | 94.07s `[86.10, 97.34]` | 21.36s `[19.64, 24.71]` | 116.99s | 21.33s | 4.00 | **198.96** | **1,345** | **327.8K** | 1,733/1,767 | 100.0% | `(0, 846,142, 0)` |
 
 Observations:
 
-- **Plan robustness:** `v1_default` OOMs on 4 JOB queries (`16b`, `16c`, `16d`, `17e`) under
-  the 2 GB pool. Under 5-fold grouped CV, both `mscn_sample_bm` and `jgmp` complete all
-  **113/113** queries with zero OOMs and zero timeouts.
-- **Accuracy:** In 5-fold grouped CV, `mscn_sample_bm` achieves the lowest median error
-  (`Q50 = 2.73`), while `jgmp` dominates the tail (`Q90 = 111`, `Q95 = 473`—34× and 65× lower
-  than `v1_default`) because explicit graph edges bind predicates to specific table instances
-  on self-joins.
-- **Optimization speed:** Lightweight `unknown_for_columns` profiles plus borrowed feature
-  extraction keep optimization 1.7–2.9× faster than `v1_default` across all 1.73M subplan
-  lookups.
+- **Planning time vs. execution time (`v1_light` control):** Almost all of the end-to-end
+  speedup over `v1_default` comes from the lightweight `unknown_for_columns` profiles and
+  cross-query canonical cache: `v1_light` cuts optimization time from `187.40s` to `74.26s`
+  (`2.5×` faster) while producing the fastest execution time (`16.35s` median in CV, `16.53s`
+  in offline transfer). Both learned models execute slightly more slowly than `v1_light` on
+  the 109 Common-OK queries (`17.09s` / `17.79s` in CV; `19.66s` / `21.33s` offline).
+- **Plan robustness:** Both `v1_default` and `v1_light` OOM on the same 4 queries (`16b`,
+  `16c`, `16d`, `17e`) under the 2 GB pool. Both `mscn_sample_bm` and `jgmp` complete all
+  **113/113** queries with zero OOMs and zero timeouts in both CV and offline transfer.
+- **Accuracy (shared 1,733-subplan subset):** In 5-fold grouped CV, `mscn_sample_bm` achieves
+  the lowest median Q-error (`1.33`), while `jgmp` dominates the tail (`Q90 = 26.63`,
+  `Q95 = 122.07`, `Qmax = 31.3K`—126×, 246×, and 65× lower than `v1_default`). Notice that
+  `100.0%` hit rate reflects `fallback_unseen = false` during evaluation; unseen joins occur
+  in `~1.3%` of lookups in CV (`22,875` / `22,888` of `1,729,055`) and `~49%` of lookups in
+  offline transfer (`840,788` / `846,142`), where `mscn_sample_bm` also sees `463,006` unseen
+  predicate features.
 - **Out-of-distribution transfer (`joblight_train -> JOB`):** `joblight_train` covers only 6
-  of JOB's 21 tables (`title`, `cast_info`, `movie_companies`, `movie_info`,
-  `movie_info_idx`, `movie_keyword`). `jgmp` generalizes ~44–96× better in tail Q-error than
-  `mscn_sample_bm` on the 15 unseen tables, though in-domain CV training still outperforms
-  OOD transfer on both accuracy and reliability.
+  of JOB's 21 tables (the remaining 15 are pre-registered in `extra_tables`, so
+  `unseen_tables = 0` even though their joins are unseen). `jgmp` generalizes far better than
+  `mscn_sample_bm` (`Q50 = 4.00` vs `69.95`, `Q95 = 1,345` vs `790,926`).
 
 ## Verification
 
@@ -387,9 +409,9 @@ cargo check -p optd-datafusion --no-default-features --all-targets --locked
 cargo test -p lce --locked
 cargo test -p optd-core --all-features --locked
 cargo test -p optd-core --no-default-features --locked
-cargo test -p optd-datafusion --lib lce_benchmark --locked
-cargo test -p optd-datafusion --lib telemetry --locked
-cargo test -p optd-datafusion --lib cardinality_regression --locked
+cargo test -p optd-datafusion --features lce --lib lce_benchmark --locked
+cargo test -p optd-datafusion --features lce --lib telemetry --locked
+cargo test -p optd-datafusion --features lce --lib cardinality_regression --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
