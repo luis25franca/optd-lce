@@ -126,6 +126,44 @@ pub struct CardinalityEstimator {
     cache: std::sync::RwLock<HashMap<String, f64>>,
     pub enable_cache: bool,
     pub fallback_unseen: bool,
+    pub(super) unseen_tables: std::sync::atomic::AtomicU64,
+    pub(super) unseen_joins: std::sync::atomic::AtomicU64,
+    pub(super) unseen_predicates: std::sync::atomic::AtomicU64,
+}
+
+impl CardinalityEstimator {
+    /// Returns unseen-feature counts observed by this estimator instance.
+    pub fn unseen_stats(&self) -> UnseenStats {
+        use std::sync::atomic::Ordering;
+        UnseenStats {
+            tables: self.unseen_tables.load(Ordering::Relaxed),
+            joins: self.unseen_joins.load(Ordering::Relaxed),
+            predicates: self.unseen_predicates.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Resets this estimator instance's unseen-feature counters to zero.
+    pub fn reset_unseen_stats(&self) {
+        use std::sync::atomic::Ordering;
+        self.unseen_tables.store(0, Ordering::Relaxed);
+        self.unseen_joins.store(0, Ordering::Relaxed);
+        self.unseen_predicates.store(0, Ordering::Relaxed);
+    }
+
+    pub(super) fn record_unseen_stats(&self, tables: u64, joins: u64, predicates: u64) {
+        use std::sync::atomic::Ordering;
+        if tables > 0 {
+            self.unseen_tables.fetch_add(tables, Ordering::Relaxed);
+        }
+        if joins > 0 {
+            self.unseen_joins.fetch_add(joins, Ordering::Relaxed);
+        }
+        if predicates > 0 {
+            self.unseen_predicates
+                .fetch_add(predicates, Ordering::Relaxed);
+        }
+        record_unseen_stats(tables, joins, predicates);
+    }
 }
 
 impl LearnedEstimator for CardinalityEstimator {

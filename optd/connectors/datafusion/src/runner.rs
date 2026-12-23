@@ -120,6 +120,8 @@ pub struct OptdRunner {
     query_history: Option<QueryHistory>,
     #[cfg(feature = "lce")]
     estimate_recorder: Mutex<Option<optd_core::lce::EstimateRecorder>>,
+    #[cfg(feature = "lce")]
+    lce_runtime: Mutex<Option<Arc<optd_core::lce::LceRuntime>>>,
 }
 
 /// Statistics source used while constructing query-local planner catalogs.
@@ -191,6 +193,8 @@ impl OptdRunner {
             query_history: None,
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
+            #[cfg(feature = "lce")]
+            lce_runtime: Mutex::new(None),
         }
     }
 
@@ -207,6 +211,8 @@ impl OptdRunner {
             query_history: None,
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
+            #[cfg(feature = "lce")]
+            lce_runtime: Mutex::new(None),
         }
     }
 
@@ -231,6 +237,8 @@ impl OptdRunner {
             query_history: None,
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
+            #[cfg(feature = "lce")]
+            lce_runtime: Mutex::new(None),
         }
     }
 
@@ -241,6 +249,31 @@ impl OptdRunner {
             .estimate_recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
+    }
+
+    /// Attaches an isolated per-runner [`optd_core::lce::LceRuntime`] for all optimizations.
+    #[cfg(feature = "lce")]
+    pub fn with_lce_runtime(self, runtime: Option<Arc<optd_core::lce::LceRuntime>>) -> Self {
+        self.set_lce_runtime(runtime);
+        self
+    }
+
+    /// Installs or clears the isolated [`optd_core::lce::LceRuntime`] on this runner.
+    #[cfg(feature = "lce")]
+    pub fn set_lce_runtime(&self, runtime: Option<Arc<optd_core::lce::LceRuntime>>) {
+        *self
+            .lce_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = runtime;
+    }
+
+    /// Returns the isolated [`optd_core::lce::LceRuntime`] attached to this runner, if any.
+    #[cfg(feature = "lce")]
+    pub fn lce_runtime(&self) -> Option<Arc<optd_core::lce::LceRuntime>> {
+        self.lce_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Enables SQL request history in this runner's persistent metadata database.
@@ -695,6 +728,15 @@ impl OptdRunner {
             .clone()
         {
             opt.analyses.set_estimate_recorder(Some(recorder));
+        }
+        #[cfg(feature = "lce")]
+        if let Some(runtime) = self
+            .lce_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            opt.analyses.set_lce_runtime(Some(runtime));
         }
         optimize(opt).map_err(|e| TryViaIrError::Failed(e.to_string()))
     }

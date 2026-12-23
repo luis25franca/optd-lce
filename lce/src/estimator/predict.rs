@@ -143,7 +143,7 @@ impl CardinalityEstimator {
                 unseen_tables += ut;
                 unseen_joins += uj;
             }
-            super::record_unseen_stats(unseen_tables, unseen_joins, 0);
+            self.record_unseen_stats(unseen_tables, unseen_joins, 0);
             if self.fallback_unseen && (unseen_tables > 0 || unseen_joins > 0) {
                 return Err(format!(
                     "Unseen features detected in JGMP query sub-plan (tables={unseen_tables}, joins={unseen_joins})"
@@ -241,7 +241,7 @@ impl CardinalityEstimator {
             unseen_joins += fd.unseen_joins;
             unseen_preds += fd.unseen_predicates;
         }
-        super::record_unseen_stats(unseen_tables, unseen_joins, unseen_preds);
+        self.record_unseen_stats(unseen_tables, unseen_joins, unseen_preds);
 
         let fallback_unseen = self.fallback_unseen;
 

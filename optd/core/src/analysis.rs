@@ -402,6 +402,24 @@ impl CardinalityProfile {
             equivalence_classes,
         }
     }
+
+    /// Clones a profile with its row count replaced by `rows.max(1.0)`, capping column
+    /// frequencies/NDVs and recomputing equivalence classes to preserve profile invariants.
+    #[cfg(feature = "lce")]
+    pub(crate) fn with_rescaled_rows(&self, rows: f64) -> Self {
+        let target = Estimate::derived(rows.max(1.0), None, None);
+        let columns = self
+            .columns
+            .iter()
+            .map(|(&column, profile)| (column, profile.cap_by_rows(&target)))
+            .collect();
+        let equivalence_classes = filter_equivalence_classes(&self.equivalence_classes, &columns);
+        Self {
+            rows: target,
+            columns,
+            equivalence_classes,
+        }
+    }
 }
 
 /// Restricts equality classes to output columns and drops classes that become singletons.
@@ -610,6 +628,8 @@ pub struct AnalysisContext {
     lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
     #[cfg(feature = "lce")]
     estimate_recorder: Option<crate::lce::EstimateRecorder>,
+    #[cfg(feature = "lce")]
+    lce_runtime: Option<Arc<crate::lce::LceRuntime>>,
 }
 
 impl AnalysisContext {
@@ -624,7 +644,29 @@ impl AnalysisContext {
             lce_estimator: None,
             #[cfg(feature = "lce")]
             estimate_recorder: None,
+            #[cfg(feature = "lce")]
+            lce_runtime: None,
         }
+    }
+
+    /// Attaches a context-local isolated LCE runtime (estimator, `v1_light`, stats, recorder).
+    #[cfg(feature = "lce")]
+    pub fn with_lce_runtime(mut self, runtime: Option<Arc<crate::lce::LceRuntime>>) -> Self {
+        self.set_lce_runtime(runtime);
+        self
+    }
+
+    /// Replaces the context-local LCE runtime and invalidates cached analyses.
+    #[cfg(feature = "lce")]
+    pub fn set_lce_runtime(&mut self, runtime: Option<Arc<crate::lce::LceRuntime>>) {
+        self.lce_runtime = runtime;
+        self.clear();
+    }
+
+    /// Returns the context-local LCE runtime, if attached.
+    #[cfg(feature = "lce")]
+    pub fn lce_runtime(&self) -> Option<&Arc<crate::lce::LceRuntime>> {
+        self.lce_runtime.as_ref()
     }
 
     /// Attaches a context-local learned cardinality estimator for this analysis context.
@@ -762,6 +804,7 @@ impl AnalysisContext {
         column_sketches: ColumnSketchStore,
         #[cfg(feature = "lce")] lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
         #[cfg(feature = "lce")] estimate_recorder: Option<crate::lce::EstimateRecorder>,
+        #[cfg(feature = "lce")] lce_runtime: Option<Arc<crate::lce::LceRuntime>>,
     ) -> Self {
         Self {
             analyses: AnalysisRegistry::new(),
@@ -772,6 +815,8 @@ impl AnalysisContext {
             lce_estimator,
             #[cfg(feature = "lce")]
             estimate_recorder,
+            #[cfg(feature = "lce")]
+            lce_runtime,
         }
     }
 
@@ -791,6 +836,8 @@ impl AnalysisContext {
             lce_estimator: self.lce_estimator.clone(),
             #[cfg(feature = "lce")]
             estimate_recorder: self.estimate_recorder.clone(),
+            #[cfg(feature = "lce")]
+            lce_runtime: self.lce_runtime.clone(),
         }
     }
 
@@ -1695,17 +1742,7 @@ fn cardinality_profile(
         OperatorData::Sort(data) => CardinalityEstimationV1::get_shared(ctx, analyses, data.input),
         OperatorData::Limit(data) => {
             let input = CardinalityEstimationV1::get_shared(ctx, analyses, data.input)?;
-            let offset = data.offset as f64;
-            let remaining = Estimate::derived(
-                (input.rows.value - offset).max(0.0),
-                input.rows.lower.map(|lower| (lower - offset).max(0.0)),
-                input.rows.upper.map(|upper| (upper - offset).max(0.0)),
-            );
-            let rows = match data.fetch {
-                Some(fetch) => remaining.cap(fetch as f64, EstimateSource::Derived),
-                None => remaining,
-            };
-            Ok(Arc::new(input.cap_by_rows(rows)))
+            Ok(Arc::new(estimate_limit_from_input(&input, data)))
         }
         OperatorData::Rename(data) => {
             let input = CardinalityEstimationV1::get_shared(ctx, analyses, data.input)?;
@@ -1723,7 +1760,7 @@ fn cardinality_profile(
         OperatorData::Aggregation(data) => {
             let input = CardinalityEstimationV1::get_shared(ctx, analyses, data.input)?;
             let input_facts = LogicalFactsAnalysis::get_shared(ctx, analyses, data.input)?;
-            Ok(Arc::new(aggregation_profile(
+            Ok(Arc::new(estimate_aggregation_from_input(
                 &input,
                 &input_facts,
                 data,
@@ -1750,6 +1787,56 @@ fn cardinality_profile(
             )))
         }
     }
+}
+
+/// Estimates a `Limit` operator profile from an already-computed input profile.
+pub(crate) fn estimate_limit_from_input(
+    input: &CardinalityProfile,
+    data: &crate::Limit,
+) -> CardinalityProfile {
+    let offset = data.offset as f64;
+    let remaining = Estimate::derived(
+        (input.rows.value - offset).max(0.0),
+        input.rows.lower.map(|lower| (lower - offset).max(0.0)),
+        input.rows.upper.map(|upper| (upper - offset).max(0.0)),
+    );
+    let rows = match data.fetch {
+        Some(fetch) => remaining.cap(fetch as f64, EstimateSource::Derived),
+        None => remaining,
+    };
+    input.cap_by_rows(rows)
+}
+
+/// Estimates an `Aggregation` operator profile from an already-computed input profile and facts.
+pub(crate) fn estimate_aggregation_from_input(
+    input: &CardinalityProfile,
+    input_facts: &LogicalFacts,
+    data: &crate::Aggregation,
+    ctx: &QueryContext,
+    config: &CardinalityEstimationConfig,
+) -> CardinalityProfile {
+    aggregation_profile(input, input_facts, data, ctx, config)
+}
+
+/// Estimates a `Join` operator profile from already-computed child profiles.
+#[cfg(feature = "lce")]
+pub(crate) fn estimate_join_from_inputs(
+    left: &CardinalityProfile,
+    right: &CardinalityProfile,
+    data: &crate::Join,
+    ctx: &QueryContext,
+    analyses: &AnalysisContext,
+) -> CardinalityProfile {
+    let config = analyses.cardinality_estimation_config();
+    join_profile_from_predicate_with_config(
+        left,
+        right,
+        data.join_type.clone(),
+        data.on,
+        ctx,
+        &config,
+        Some(analyses.catalog().as_ref()),
+    )
 }
 
 fn scan_profile(

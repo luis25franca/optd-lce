@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::analysis::{
     Analysis, AnalysisResult, Analyzable, AvailableColumns, CachedAnalysis,
-    CardinalityEstimationV1, CardinalityProfile, OperatorAnalysisState, typed_analysis,
+    CardinalityEstimationV1, CardinalityProfile, LogicalFactsAnalysis, OperatorAnalysisState,
+    estimate_aggregation_from_input, estimate_join_from_inputs, estimate_limit_from_input,
+    typed_analysis,
 };
 use crate::{
     AnalysisContext, BinaryOp, Column, Expr, ExprData, NaryOp, Operator, OperatorData,
@@ -46,6 +48,153 @@ static V1_LIGHT_CACHE: OnceLock<RwLock<std::collections::HashMap<String, f64>>> 
 
 /// Shared map recording the optimizer's actual cardinality estimate per canonical subplan signature.
 pub type EstimateRecorder = Arc<Mutex<std::collections::HashMap<String, f64>>>;
+
+/// Isolated, per-context LCE runtime holding the active estimator, `v1_light` control state,
+/// instrumentation counters, and optional estimate recorder.
+///
+/// Attaching an [`LceRuntime`] to an [`AnalysisContext`] or `OptdRunner` avoids all process-global
+/// statics so concurrent sessions and tests remain completely isolated.
+pub struct LceRuntime {
+    estimator: RwLock<Option<Arc<CardinalityEstimator>>>,
+    hits: AtomicU64,
+    fallbacks: AtomicU64,
+    passthroughs: AtomicU64,
+    v1_light_mode: AtomicBool,
+    v1_light_cache: RwLock<std::collections::HashMap<String, f64>>,
+    estimate_recorder: RwLock<Option<EstimateRecorder>>,
+}
+
+impl Default for LceRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LceRuntime {
+    /// Creates an empty runtime with LCE and `v1_light` disabled.
+    pub fn new() -> Self {
+        Self {
+            estimator: RwLock::new(None),
+            hits: AtomicU64::new(0),
+            fallbacks: AtomicU64::new(0),
+            passthroughs: AtomicU64::new(0),
+            v1_light_mode: AtomicBool::new(false),
+            v1_light_cache: RwLock::new(std::collections::HashMap::new()),
+            estimate_recorder: RwLock::new(None),
+        }
+    }
+
+    /// Creates a runtime pre-configured with a shared learned estimator.
+    pub fn with_estimator(estimator: Arc<CardinalityEstimator>) -> Self {
+        let rt = Self::new();
+        rt.set_estimator(Some(estimator));
+        rt
+    }
+
+    /// Creates a runtime pre-configured for benchmark `v1_light` control mode.
+    pub fn with_v1_light_mode(enabled: bool) -> Self {
+        let rt = Self::new();
+        rt.set_v1_light_mode(enabled);
+        rt
+    }
+
+    /// Installs or clears the active learned estimator for this runtime.
+    pub fn set_estimator(&self, estimator: Option<Arc<CardinalityEstimator>>) {
+        *self
+            .estimator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = estimator;
+    }
+
+    /// Returns the active learned estimator for this runtime, if any.
+    #[inline]
+    pub fn estimator(&self) -> Option<Arc<CardinalityEstimator>> {
+        self.estimator
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Enables or disables `v1_light` control mode for this runtime.
+    pub fn set_v1_light_mode(&self, enabled: bool) {
+        self.v1_light_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether `v1_light` control mode is enabled for this runtime.
+    #[inline]
+    pub fn is_v1_light_mode(&self) -> bool {
+        self.v1_light_mode.load(Ordering::Relaxed)
+    }
+
+    /// Clears this runtime's `v1_light` cross-query cache.
+    pub fn clear_v1_light_cache(&self) {
+        self.v1_light_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn v1_light_get(&self, sig: &str) -> Option<f64> {
+        self.v1_light_cache
+            .read()
+            .ok()
+            .and_then(|g| g.get(sig).copied())
+    }
+
+    fn v1_light_insert(&self, sig: String, rows: f64) {
+        if let Ok(mut g) = self.v1_light_cache.write() {
+            g.insert(sig, rows);
+        }
+    }
+
+    /// Installs or clears the subplan estimate recorder for this runtime.
+    pub fn set_estimate_recorder(&self, recorder: Option<EstimateRecorder>) {
+        *self
+            .estimate_recorder
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
+    }
+
+    /// Returns the subplan estimate recorder for this runtime, if any.
+    pub fn estimate_recorder(&self) -> Option<EstimateRecorder> {
+        self.estimate_recorder
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Returns true when this runtime has either `v1_light` or a learned estimator enabled.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.is_v1_light_mode() || self.estimator().is_some()
+    }
+
+    /// Returns isolated lookup and unseen-feature counters for this runtime.
+    pub fn stats(&self) -> LceStats {
+        let unseen = self
+            .estimator()
+            .map(|e| e.unseen_stats())
+            .unwrap_or_default();
+        LceStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            fallbacks: self.fallbacks.load(Ordering::Relaxed),
+            passthroughs: self.passthroughs.load(Ordering::Relaxed),
+            unseen_tables: unseen.tables,
+            unseen_joins: unseen.joins,
+            unseen_predicates: unseen.predicates,
+        }
+    }
+
+    /// Resets this runtime's lookup counters and (if installed) its estimator's unseen counters.
+    pub fn reset_stats(&self) {
+        self.hits.store(0, Ordering::Relaxed);
+        self.fallbacks.store(0, Ordering::Relaxed);
+        self.passthroughs.store(0, Ordering::Relaxed);
+        if let Some(est) = self.estimator() {
+            est.reset_unseen_stats();
+        }
+    }
+}
 
 /// Enables or disables benchmark-only `v1_light` control mode.
 ///
@@ -124,8 +273,15 @@ pub fn canonical_resolved_signature(
     (full_sig, table_key)
 }
 
+fn active_recorder(analyses: &AnalysisContext) -> Option<EstimateRecorder> {
+    if let Some(rec) = analyses.estimate_recorder() {
+        return Some(Arc::clone(rec));
+    }
+    analyses.lce_runtime().and_then(|rt| rt.estimate_recorder())
+}
+
 fn record_estimate_with_features(analyses: &AnalysisContext, features: &LceFeatures, rows: f64) {
-    if let Some(recorder) = analyses.estimate_recorder()
+    if let Some(recorder) = active_recorder(analyses)
         && !features.unsupported
         && !features.tables.is_empty()
     {
@@ -144,7 +300,7 @@ pub fn record_v1_estimate_if_recording(
     op: Operator,
     rows: f64,
 ) {
-    if analyses.estimate_recorder().is_some() {
+    if active_recorder(analyses).is_some() {
         let features = LceFeatureExtractor::extract(op, ctx);
         record_estimate_with_features(analyses, &features, rows);
     }
@@ -229,10 +385,15 @@ pub fn is_lce_active() -> bool {
     HAS_ESTIMATOR.load(Ordering::Relaxed)
 }
 
-/// Returns `true` when LCE is enabled AND either `analyses` carries a context-local
-/// estimator, a global estimator is installed, or benchmark `v1_light` control mode is active.
+/// Returns `true` when LCE is active for `analyses`.
+///
+/// When a context-local [`LceRuntime`] is attached, it is consulted exclusively and global
+/// statics are never read.
 #[inline]
 pub fn is_lce_active_for(analyses: &AnalysisContext) -> bool {
+    if let Some(rt) = analyses.lce_runtime() {
+        return rt.is_active();
+    }
     if is_v1_light_mode() {
         return true;
     }
@@ -973,13 +1134,34 @@ pub fn lce_global_state() -> &'static LceGlobalState {
     LCE_STATE.get_or_init(LceGlobalState::new)
 }
 
+/// Lazily reconstructs a column-complete profile for a child of a downstream operator
+/// (`Aggregation`, `Limit`, non-inner `Join`) while preserving any LCE-estimated row count.
+///
+/// Inner-join SPJ subplans stay lightweight (`unknown_for_columns`) until a downstream operator
+/// actually needs column NDVs or equivalence classes.
+fn resolve_child_profile_for_downstream(
+    ctx: &QueryContext,
+    analyses: &mut AnalysisContext,
+    child: Operator,
+) -> AnalysisResult<Arc<CardinalityProfile>> {
+    let v1_prof = CardinalityEstimationV1::get_shared(ctx, analyses, child)?;
+    let lce_prof = LceCardinalityEstimation::get_shared(ctx, analyses, child)?;
+    if (lce_prof.rows.value - v1_prof.rows.value).abs() <= f64::EPSILON {
+        return Ok(v1_prof);
+    }
+    // Only rescale if the LCE profile actually replaced V1's column profiles with unknowns.
+    if lce_prof.equivalence_classes.is_empty() && !v1_prof.columns.is_empty() {
+        return Ok(Arc::new(v1_prof.with_rescaled_rows(lce_prof.rows.value)));
+    }
+    Ok(lce_prof)
+}
+
 /// An `Analyzable` pass providing learned MSCN/JGMP cardinality estimation.
 ///
-/// Operators outside SPJ inner-join scope (`Aggregation`, `Limit`,
-/// `ConstScan`, `TableFunction`, non-inner `Join`, and wrappers above them)
-/// fall through to [`CardinalityEstimationV1`].
-/// When the model returns a prediction, column profiles use lightweight
-/// unknown metadata rather than recomputing V1 profiles.
+/// Inner-join SPJ subplans emit lightweight `unknown_for_columns` profiles during join
+/// enumeration so column-profile cloning overhead is avoided. Downstream operators outside
+/// SPJ scope (`Aggregation`, `Limit`, non-inner `Join`) lazily reconstruct and rescale V1
+/// column profiles to match the LCE-estimated child row count.
 #[derive(Default)]
 pub struct LceCardinalityEstimation {
     state: OperatorAnalysisState<Arc<CardinalityProfile>>,
@@ -998,43 +1180,101 @@ impl CachedAnalysis for LceCardinalityEstimation {
         analyses: &mut AnalysisContext,
         op: Operator,
     ) -> AnalysisResult<Self::Output> {
-        // Fall through to analytical estimates for operators outside MSCN/JGMP scope.
-        if matches!(
-            op.get(ctx),
-            OperatorData::Aggregation(_)
-                | OperatorData::Limit(_)
-                | OperatorData::ConstScan(_)
-                | OperatorData::TableFunction(_)
-        ) {
-            LCE_PASSTHROUGHS.fetch_add(1, Ordering::Relaxed);
-            return CardinalityEstimationV1::get_shared(ctx, analyses, op);
+        let rt = analyses.lce_runtime().cloned();
+        let record_passthrough = || {
+            if let Some(ref r) = rt {
+                r.passthroughs.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LCE_PASSTHROUGHS.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let record_hit = || {
+            if let Some(ref r) = rt {
+                r.hits.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LCE_HITS.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let record_fallback = || {
+            if let Some(ref r) = rt {
+                r.fallbacks.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        // Operators outside MSCN/JGMP scope: lazily reconstruct child column profiles
+        // rescaled to the child's LCE row count when applicable.
+        match op.get(ctx) {
+            OperatorData::Aggregation(data) => {
+                record_passthrough();
+                let input = resolve_child_profile_for_downstream(ctx, analyses, data.input)?;
+                let input_facts = LogicalFactsAnalysis::get_shared(ctx, analyses, data.input)?;
+                let config = analyses.cardinality_estimation_config();
+                return Ok(Arc::new(estimate_aggregation_from_input(
+                    &input,
+                    &input_facts,
+                    data,
+                    ctx,
+                    &config,
+                )));
+            }
+            OperatorData::Limit(data) => {
+                record_passthrough();
+                let input = resolve_child_profile_for_downstream(ctx, analyses, data.input)?;
+                return Ok(Arc::new(estimate_limit_from_input(&input, data)));
+            }
+            OperatorData::ConstScan(_) | OperatorData::TableFunction(_) => {
+                record_passthrough();
+                return CardinalityEstimationV1::get_shared(ctx, analyses, op);
+            }
+            _ => {}
         }
 
         let features = LceFeatureExtractor::extract(op, ctx);
         if features.unsupported {
-            LCE_PASSTHROUGHS.fetch_add(1, Ordering::Relaxed);
+            record_passthrough();
+            if let OperatorData::Join(data) = op.get(ctx) {
+                let left = resolve_child_profile_for_downstream(ctx, analyses, data.outer)?;
+                let right = resolve_child_profile_for_downstream(ctx, analyses, data.inner)?;
+                return Ok(Arc::new(estimate_join_from_inputs(
+                    &left, &right, data, ctx, analyses,
+                )));
+            }
             return CardinalityEstimationV1::get_shared(ctx, analyses, op);
         }
 
-        if is_v1_light_mode() && analyses.lce_estimator().is_none() && !features.tables.is_empty() {
+        let use_v1_light = match &rt {
+            Some(r) => r.is_v1_light_mode() && r.estimator().is_none(),
+            None => is_v1_light_mode() && analyses.lce_estimator().is_none(),
+        };
+        if use_v1_light && !features.tables.is_empty() {
             let (sig, _) = canonical_resolved_signature(
                 &features.tables,
                 &features.joins,
                 &features.predicates,
             );
-            let cached = v1_light_cache()
-                .read()
-                .ok()
-                .and_then(|g| g.get(&sig).copied());
+            let cached = match &rt {
+                Some(r) => r.v1_light_get(&sig),
+                None => v1_light_cache()
+                    .read()
+                    .ok()
+                    .and_then(|g| g.get(&sig).copied()),
+            };
             let clamped_rows = if let Some(rows) = cached {
-                LCE_HITS.fetch_add(1, Ordering::Relaxed);
+                record_hit();
                 rows.max(1.0)
             } else {
-                LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                record_fallback();
                 let prof = CardinalityEstimationV1::get_shared(ctx, analyses, op)?;
                 let rows = prof.rows.value.max(1.0);
-                if let Ok(mut g) = v1_light_cache().write() {
-                    g.insert(sig, rows);
+                match &rt {
+                    Some(r) => r.v1_light_insert(sig, rows),
+                    None => {
+                        if let Ok(mut g) = v1_light_cache().write() {
+                            g.insert(sig, rows);
+                        }
+                    }
                 }
                 rows
             };
@@ -1047,10 +1287,13 @@ impl CachedAnalysis for LceCardinalityEstimation {
         }
 
         let pred_rows = if !features.tables.is_empty() {
-            let estimator = analyses
-                .lce_estimator()
-                .cloned()
-                .or_else(|| lce_global_state().estimator());
+            let estimator = match &rt {
+                Some(r) => r.estimator(),
+                None => analyses
+                    .lce_estimator()
+                    .cloned()
+                    .or_else(|| lce_global_state().estimator()),
+            };
             if let Some(estimator) = estimator {
                 let query = SubplanQuery {
                     query_name: None,
@@ -1067,7 +1310,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
         };
 
         if let Some(pred_rows) = pred_rows {
-            LCE_HITS.fetch_add(1, Ordering::Relaxed);
+            record_hit();
             let clamped_rows = pred_rows.max(1.0);
             record_estimate_with_features(analyses, &features, clamped_rows);
             let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
@@ -1077,7 +1320,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
             )));
         }
 
-        LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        record_fallback();
         // Fallback to V1 analytical estimates.
         let prof = CardinalityEstimationV1::get_shared(ctx, analyses, op)?;
         record_estimate_with_features(analyses, &features, prof.rows.value);
@@ -1985,5 +2228,185 @@ mod tests {
             rec2.lock().unwrap().get(&expected_sig).copied(),
             Some(250.0)
         );
+    }
+
+    #[test]
+    fn test_lce_runtime_isolates_concurrent_contexts() {
+        let mut ctx = QueryContext::new();
+        let id = ColumnData::with_qualifier("id".to_string(), DataType::Int64, "items".to_string())
+            .add(&mut ctx);
+        let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("items"),
+            columns: vec![id],
+        })
+        .add(&mut ctx);
+        ctx.set_root(scan);
+
+        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        crate::Catalog::create_table(catalog.as_ref(), TableRef::bare("items"), schema, None)
+            .unwrap();
+        crate::Catalog::set_table_statistics(
+            catalog.as_ref(),
+            TableRef::bare("items"),
+            crate::TableStatistics {
+                row_count: Some(500),
+                size_bytes: None,
+                column_statistics: Default::default(),
+                constraints: Default::default(),
+            },
+        )
+        .unwrap();
+
+        let est = Arc::new(CardinalityEstimator::new_cold_start_from_schema(
+            &["other_tbl".to_string()],
+            std::collections::HashMap::new(),
+            &[],
+            BitmapType::None,
+            Some(16),
+            Some(1),
+        ));
+
+        let rt_light = Arc::new(LceRuntime::with_v1_light_mode(true));
+        let rt_est = Arc::new(LceRuntime::with_estimator(Arc::clone(&est)));
+        let rec_est: EstimateRecorder = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        rt_est.set_estimate_recorder(Some(Arc::clone(&rec_est)));
+
+        let cat1 = Arc::clone(&catalog) as Arc<dyn crate::Catalog>;
+        let cat2 = Arc::clone(&catalog) as Arc<dyn crate::Catalog>;
+        let ctx1 = ctx.clone();
+        let ctx2 = ctx.clone();
+        let rt1 = Arc::clone(&rt_light);
+        let rt2 = Arc::clone(&rt_est);
+
+        let h1 = std::thread::spawn(move || {
+            let mut a = AnalysisContext::new(cat1).with_lce_runtime(Some(rt1));
+            assert!(is_lce_active_for(&a));
+            let p1 = LceCardinalityEstimation::get_shared(&ctx1, &mut a, scan).unwrap();
+            let a2 = a.fork();
+            let mut a2 = a2;
+            let p2 = LceCardinalityEstimation::get_shared(&ctx1, &mut a2, scan).unwrap();
+            (p1.rows.value, p2.rows.value)
+        });
+        let h2 = std::thread::spawn(move || {
+            let mut a = AnalysisContext::new(cat2).with_lce_runtime(Some(rt2));
+            assert!(is_lce_active_for(&a));
+            let p = LceCardinalityEstimation::get_shared(&ctx2, &mut a, scan).unwrap();
+            p.rows.value
+        });
+
+        let (r1, r2) = h1.join().unwrap();
+        let r_est = h2.join().unwrap();
+        assert_eq!((r1, r2), (500.0, 500.0));
+        assert!(r_est >= 1.0);
+
+        let s_light = rt_light.stats();
+        assert_eq!(s_light.fallbacks, 1);
+        assert_eq!(s_light.hits, 1);
+        assert_eq!(s_light.unseen_tables, 0);
+
+        let s_est = rt_est.stats();
+        assert!(s_est.unseen_tables >= 1);
+        assert!(!rec_est.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_downstream_aggregation_and_limit_lazily_preserve_column_profiles() {
+        use crate::{Aggregation, Limit};
+
+        let mut ctx = QueryContext::new();
+        let grp = ColumnData::with_qualifier("grp".to_string(), DataType::Int64, "t".to_string())
+            .add(&mut ctx);
+        let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("t"),
+            columns: vec![grp],
+        })
+        .add(&mut ctx);
+        let key_expr = ExprData::ColumnRef(grp).add(&mut ctx);
+        let agg = OperatorData::Aggregation(Aggregation {
+            execution: crate::Execution::Logical,
+            keys: vec![key_expr],
+            aggregates: vec![],
+            input: scan,
+        })
+        .add(&mut ctx);
+        let lim = OperatorData::Limit(Limit {
+            execution: crate::Execution::Logical,
+            offset: 0,
+            fetch: Some(1_000),
+            input: scan,
+        })
+        .add(&mut ctx);
+        ctx.set_root(agg);
+
+        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "grp",
+            DataType::Int64,
+            false,
+        )]));
+        crate::Catalog::create_table(catalog.as_ref(), TableRef::bare("t"), schema, None).unwrap();
+        let mut col_stats = std::collections::BTreeMap::new();
+        col_stats.insert(
+            "grp".to_string(),
+            crate::ColumnStatistics {
+                lower_bound: None,
+                upper_bound: None,
+                frequency: Some(10_000),
+                distinct: Some(500),
+                distribution: None,
+                sketches: None,
+            },
+        );
+        crate::Catalog::set_table_statistics(
+            catalog.as_ref(),
+            TableRef::bare("t"),
+            crate::TableStatistics {
+                row_count: Some(10_000),
+                size_bytes: None,
+                column_statistics: col_stats,
+                constraints: Default::default(),
+            },
+        )
+        .unwrap();
+
+        let mut est = CardinalityEstimator::new_cold_start_from_schema(
+            &["t".to_string()],
+            std::collections::HashMap::new(),
+            &[],
+            BitmapType::None,
+            Some(16),
+            Some(1),
+        );
+        est.set_fallback_unseen(false);
+        est.set_check_experience(false);
+        let rt = Arc::new(LceRuntime::with_estimator(Arc::new(est)));
+
+        let mut analyses = AnalysisContext::new(catalog).with_lce_runtime(Some(rt));
+        let scan_lce = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, scan).unwrap();
+        let agg_lce = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, agg).unwrap();
+        let lim_lce = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, lim).unwrap();
+
+        // Inner SPJ scan stays lightweight (unknown_for_columns caps NDV at 100.0).
+        assert_eq!(
+            scan_lce.columns.get(&grp).unwrap().distinct.value,
+            100.0_f64.min(scan_lce.rows.value)
+        );
+        // Aggregation above scan lazily reconstructs catalog NDV (500), capped by LCE's row count.
+        let expected_agg_rows = scan_lce.rows.value.clamp(1.0, 500.0);
+        assert!(
+            (agg_lce.rows.value - expected_agg_rows).abs() < 1e-6,
+            "expected agg rows {expected_agg_rows}, got {} (scan_lce={})",
+            agg_lce.rows.value,
+            scan_lce.rows.value
+        );
+        // Limit above scan respects LCE's row count capped by fetch.
+        assert!((lim_lce.rows.value - scan_lce.rows.value.min(1_000.0)).abs() < 1e-6);
     }
 }

@@ -106,6 +106,9 @@ impl CardinalityEstimator {
             cache: std::sync::RwLock::new(HashMap::new()),
             enable_cache: default_enable_cache(),
             fallback_unseen: super::predict::fallback_unseen_enabled(),
+            unseen_tables: std::sync::atomic::AtomicU64::new(0),
+            unseen_joins: std::sync::atomic::AtomicU64::new(0),
+            unseen_predicates: std::sync::atomic::AtomicU64::new(0),
         }
     }
 

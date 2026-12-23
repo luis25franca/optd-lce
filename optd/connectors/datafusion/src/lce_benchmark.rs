@@ -15,8 +15,8 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::{SessionConfig, SessionContext};
 pub use optd_core::lce::canonical_resolved_signature;
 use optd_core::lce::{
-    EstimateRecorder, LceStats, clear_v1_light_cache, lce_global_state, lce_stats, reset_lce_stats,
-    set_use_lce, set_v1_light_mode,
+    EstimateRecorder, LceRuntime, LceStats, clear_v1_light_cache, lce_global_state,
+    reset_lce_stats, set_use_lce, set_v1_light_mode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -724,7 +724,8 @@ pub async fn run_lce_benchmark(
         set_use_lce(false);
         reset_lce_stats();
         let base_resolver = TableNameResolver::from_session(&base_session).await;
-        let base_runner = OptdRunner::new(base_session);
+        let base_runner =
+            OptdRunner::new(base_session).with_lce_runtime(Some(Arc::new(LceRuntime::new())));
 
         eprintln!("Phase 1: collecting reference labels with v1_default (dynamic filters off)...");
         let mut ref_summary = StrategySummary::default();
@@ -781,7 +782,8 @@ pub async fn run_lce_benchmark(
                     let session = new_session(cfg.memory_limit_mb)?;
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
-                    let runner = OptdRunner::new(session);
+                    let runner = OptdRunner::new(session)
+                        .with_lce_runtime(Some(Arc::new(LceRuntime::new())));
                     evaluate_queries(
                         &runner,
                         &resolver,
@@ -796,11 +798,11 @@ pub async fn run_lce_benchmark(
                     .await;
                 }
                 BenchmarkStrategy::V1Light => {
-                    set_v1_light_mode(true);
+                    let rt = Arc::new(LceRuntime::with_v1_light_mode(true));
                     let session = new_session(cfg.memory_limit_mb)?;
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
-                    let runner = OptdRunner::new(session);
+                    let runner = OptdRunner::new(session).with_lce_runtime(Some(Arc::clone(&rt)));
                     evaluate_queries(
                         &runner,
                         &resolver,
@@ -813,9 +815,7 @@ pub async fn run_lce_benchmark(
                         |_, _, _, _| {},
                     )
                     .await;
-                    summary.lce_stats = lce_stats();
-                    set_v1_light_mode(false);
-                    clear_v1_light_cache();
+                    summary.lce_stats = rt.stats();
                 }
                 BenchmarkStrategy::V1Sketches => {
                     // Full-scan sketches materialize entire Parquet tables in memory.
@@ -823,7 +823,8 @@ pub async fn run_lce_benchmark(
                     let session = new_session(sketch_mem_mb)?;
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
-                    let runner = OptdRunner::with_full_scan_sketches(session);
+                    let runner = OptdRunner::with_full_scan_sketches(session)
+                        .with_lce_runtime(Some(Arc::new(LceRuntime::new())));
                     evaluate_queries(
                         &runner,
                         &resolver,
@@ -841,7 +842,8 @@ pub async fn run_lce_benchmark(
                     let session = new_session(cfg.memory_limit_mb)?;
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
-                    let runner = OptdRunner::new(session);
+                    let rt = Arc::new(LceRuntime::new());
+                    let runner = OptdRunner::new(session).with_lce_runtime(Some(Arc::clone(&rt)));
 
                     if let Some(ref train_dir) = cfg.train_json_dir {
                         let est_cfg = lce::estimator::EstimatorConfig {
@@ -882,8 +884,7 @@ pub async fn run_lce_benchmark(
                             train_dir,
                             summary.train_time.as_secs_f64()
                         );
-                        lce_global_state().set_estimator(Some(est));
-                        set_use_lce(true);
+                        rt.set_estimator(Some(Arc::new(est)));
 
                         evaluate_queries(
                             &runner,
@@ -897,7 +898,7 @@ pub async fn run_lce_benchmark(
                             |_, _, _, _| {},
                         )
                         .await;
-                        summary.lce_stats = lce_stats();
+                        summary.lce_stats = rt.stats();
                     } else {
                         let kind = match strategy {
                             BenchmarkStrategy::MscnSampleBm => LceModelKind::MscnSampleBm,
@@ -907,6 +908,7 @@ pub async fn run_lce_benchmark(
 
                         for fold_id in 0..folds {
                             // Never reuse the previous fold's model if this fold fails.
+                            rt.set_estimator(None);
                             lce_global_state().set_estimator(None);
 
                             let train_data: Vec<(&str, &RawQueryTelemetry)> = queries
@@ -968,6 +970,7 @@ pub async fn run_lce_benchmark(
                                 }
                             }
                             summary.train_time += t0.elapsed();
+                            rt.set_estimator(trainer.estimator.clone());
 
                             let test_queries: Vec<(usize, &QuerySpec)> = queries
                                 .iter()
@@ -998,12 +1001,13 @@ pub async fn run_lce_benchmark(
                                             lr,
                                             batch_size,
                                         );
+                                        rt.set_estimator(trainer.estimator.clone());
                                     }
                                 },
                             )
                             .await;
                         }
-                        summary.lce_stats = lce_stats();
+                        summary.lce_stats = rt.stats();
                     }
                 }
             }

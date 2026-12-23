@@ -46,9 +46,9 @@ pub use hypergraph::{
 };
 #[cfg(feature = "lce")]
 pub use lce::{
-    LceCardinalityEstimation, LceFeatureExtractor, LceFeatures, LceGlobalState, LceStats,
-    extract_catalog_key_constraints, is_lce_active, is_lce_active_for, is_use_lce_enabled,
-    lce_global_state, lce_stats, reset_lce_stats, set_use_lce,
+    LceCardinalityEstimation, LceFeatureExtractor, LceFeatures, LceGlobalState, LceRuntime,
+    LceStats, extract_catalog_key_constraints, is_lce_active, is_lce_active_for,
+    is_use_lce_enabled, lce_global_state, lce_stats, reset_lce_stats, set_use_lce,
 };
 pub use optimize::{
     Direction, ExprSimplify, HolisticUnnesting, JoinOrdering, JoinTreeNormalize,
@@ -848,6 +848,8 @@ pub struct PlannedQuery {
     lce_estimator: Option<Arc<::lce::estimator::CardinalityEstimator>>,
     #[cfg(feature = "lce")]
     estimate_recorder: Option<lce::EstimateRecorder>,
+    #[cfg(feature = "lce")]
+    lce_runtime: Option<Arc<lce::LceRuntime>>,
 }
 
 impl PlannedQuery {
@@ -862,7 +864,22 @@ impl PlannedQuery {
             lce_estimator: None,
             #[cfg(feature = "lce")]
             estimate_recorder: None,
+            #[cfg(feature = "lce")]
+            lce_runtime: None,
         }
+    }
+
+    /// Attaches a context-local isolated LCE runtime for subsequent analyses.
+    #[cfg(feature = "lce")]
+    pub fn with_lce_runtime(mut self, runtime: Option<Arc<lce::LceRuntime>>) -> Self {
+        self.lce_runtime = runtime;
+        self
+    }
+
+    /// Returns the context-local LCE runtime retained with this plan.
+    #[cfg(feature = "lce")]
+    pub fn lce_runtime(&self) -> Option<&Arc<lce::LceRuntime>> {
+        self.lce_runtime.as_ref()
     }
 
     /// Attaches a context-local learned cardinality estimator for subsequent analyses.
@@ -921,6 +938,8 @@ impl PlannedQuery {
             self.lce_estimator.clone(),
             #[cfg(feature = "lce")]
             self.estimate_recorder.clone(),
+            #[cfg(feature = "lce")]
+            self.lce_runtime.clone(),
         )
     }
 
@@ -969,6 +988,8 @@ impl OptimizerContext {
             lce_estimator: self.analyses.lce_estimator().cloned(),
             #[cfg(feature = "lce")]
             estimate_recorder: self.analyses.estimate_recorder().cloned(),
+            #[cfg(feature = "lce")]
+            lce_runtime: self.analyses.lce_runtime().cloned(),
         }
     }
 }
