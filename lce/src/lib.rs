@@ -33,6 +33,7 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+pub mod benchmarks;
 pub mod constants;
 pub mod estimator;
 pub mod featurizer;
@@ -108,112 +109,7 @@ pub fn canonical_subplan_signature(
     format!("{:?}|{:?}|{:?}", sorted_tables, sorted_joins, sorted_preds)
 }
 
-/// Standard IMDB / JOB and TPC-H table alias pairs (`(alias, canonical_table)`).
-pub const STANDARD_BENCHMARK_ALIASES: &[(&str, &str)] = &[
-    // JOB / IMDB
-    ("t", "title"),
-    ("t1", "title"),
-    ("t2", "title"),
-    ("title", "title"),
-    ("ci", "cast_info"),
-    ("cast_info", "cast_info"),
-    ("mc", "movie_companies"),
-    ("mc1", "movie_companies"),
-    ("mc2", "movie_companies"),
-    ("movie_companies", "movie_companies"),
-    ("mi", "movie_info"),
-    ("movie_info", "movie_info"),
-    ("mi_idx", "movie_info_idx"),
-    ("movie_info_idx", "movie_info_idx"),
-    ("mk", "movie_keyword"),
-    ("movie_keyword", "movie_keyword"),
-    ("k", "keyword"),
-    ("keyword", "keyword"),
-    ("n", "name"),
-    ("n1", "name"),
-    ("n2", "name"),
-    ("name", "name"),
-    ("cn", "company_name"),
-    ("cn1", "company_name"),
-    ("cn2", "company_name"),
-    ("company_name", "company_name"),
-    ("ct", "company_type"),
-    ("company_type", "company_type"),
-    ("it", "info_type"),
-    ("it1", "info_type"),
-    ("it2", "info_type"),
-    ("it3", "info_type"),
-    ("info_type", "info_type"),
-    ("kt", "kind_type"),
-    ("kind_type", "kind_type"),
-    ("an", "aka_name"),
-    ("aka_name", "aka_name"),
-    ("at", "aka_title"),
-    ("aka_title", "aka_title"),
-    ("chn", "char_name"),
-    ("char_name", "char_name"),
-    ("cc", "complete_cast"),
-    ("complete_cast", "complete_cast"),
-    ("cct1", "comp_cast_type"),
-    ("cct2", "comp_cast_type"),
-    ("comp_cast_type", "comp_cast_type"),
-    ("ml", "movie_link"),
-    ("movie_link", "movie_link"),
-    ("lt", "link_type"),
-    ("link_type", "link_type"),
-    ("pi", "person_info"),
-    ("person_info", "person_info"),
-    ("rt", "role_type"),
-    ("role_type", "role_type"),
-    // TPC-H
-    ("c", "customer"),
-    ("customer", "customer"),
-    ("l", "lineitem"),
-    ("lineitem", "lineitem"),
-    ("o", "orders"),
-    ("orders", "orders"),
-    ("p", "part"),
-    ("part", "part"),
-    ("ps", "partsupp"),
-    ("partsupp", "partsupp"),
-    ("r", "region"),
-    ("region", "region"),
-    ("s", "supplier"),
-    ("supplier", "supplier"),
-    ("nation", "nation"),
-];
-
-fn match_canonical_alias(alias: &str) -> Option<&'static str> {
-    STANDARD_BENCHMARK_ALIASES
-        .iter()
-        .find(|&&(a, _)| a.eq_ignore_ascii_case(alias))
-        .map(|&(_, table)| table)
-}
-
-/// Map standard IMDB / JOB and TPC-H table aliases to their canonical table name.
-pub fn resolve_table_alias(alias: &str) -> &str {
-    if let Some(canonical) = match_canonical_alias(alias) {
-        return canonical;
-    }
-
-    let stripped = alias.trim_end_matches(|c: char| c.is_ascii_digit());
-    if stripped.len() < alias.len()
-        && !stripped.is_empty()
-        && let Some(canonical) = match_canonical_alias(stripped)
-    {
-        return canonical;
-    }
-
-    if let Some((prefix, suffix)) = alias.rsplit_once('_')
-        && !prefix.is_empty()
-        && !suffix.is_empty()
-        && suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        prefix
-    } else {
-        alias
-    }
-}
+pub use benchmarks::{STANDARD_BENCHMARK_ALIASES, resolve_table_alias};
 
 #[cfg(test)]
 mod tests {

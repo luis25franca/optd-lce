@@ -44,6 +44,9 @@ pub struct SampleContext {
     pub join_col_samples: HashMap<(String, String), TableSample>,
 }
 
+// TODO: headerless JOB/TPC-H CSV schemas are kept only for offline benchmark/demo sample
+// compatibility. Move behind a benchmark/demo feature once all sample loaders use headered CSVs
+// or embedded `SampleContext` payloads.
 fn get_schemas() -> &'static HashMap<&'static str, Vec<&'static str>> {
     static SCHEMAS: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
     SCHEMAS.get_or_init(|| {

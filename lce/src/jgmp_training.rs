@@ -10,8 +10,8 @@ use crate::estimator::{EstimatorConfig, LossType, compute_mse_loss};
 use crate::featurizer::Predicate;
 use crate::flow_loss::{FlowCostModel, FlowGraph, candle_surrogate_loss, evaluate_flow_loss};
 use crate::jgmp_featurizer::{
-    JgmpBatch, JgmpEdge, JgmpFeaturizer, JgmpGraph, alias_to_table_name, default_table_rows,
-    extract_jgmp_samples,
+    DEFAULT_UNKNOWN_TABLE_ROWS, JgmpBatch, JgmpEdge, JgmpFeaturizer, JgmpGraph,
+    alias_to_table_name, extract_jgmp_samples,
 };
 use crate::jgmp_model::{JgmpModel, JgmpModelConfig};
 use crate::model::{AnyModel, ModelConfig, ModelType};
@@ -56,7 +56,7 @@ pub fn relax_graph_for_monotonicity(
         let tbl = resolve_node_table(featurizer, &n.alias, n.table_id);
         let base_rows = featurizer
             .map(|f| f.table_rows(tbl))
-            .unwrap_or_else(|| default_table_rows(tbl));
+            .unwrap_or(DEFAULT_UNKNOWN_TABLE_ROWS);
         let unfilt_log = (base_rows.ln() as f32).max(0.0);
         let unfilt_bm = featurizer.map(|f| f.compute_sample_bitmap(tbl, &[]));
         let bm_filtered = match &unfilt_bm {
@@ -104,7 +104,7 @@ pub fn relax_graph_for_monotonicity(
                 .unwrap_or_else(|| vec![1.0f32; bm_len]);
             let base_rows = featurizer
                 .map(|f| f.table_rows(&tbl))
-                .unwrap_or_else(|| default_table_rows(&tbl));
+                .unwrap_or(DEFAULT_UNKNOWN_TABLE_ROWS);
             relaxed.nodes[chosen].log_cardinality = (base_rows.ln() as f32).max(0.0);
             Some(relaxed)
         }

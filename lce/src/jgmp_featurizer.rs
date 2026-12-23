@@ -25,77 +25,14 @@ pub const UNKNOWN_ID: usize = 0;
 /// Sentinel name stored at index [`UNKNOWN_ID`] in `id_to_table` and `id_to_join`.
 pub const UNKNOWN_NAME: &str = "__unknown__";
 
-/// Known table schema for JOB workload.
-pub const JOB_TABLES: &[&str] = &[
-    "aka_name",
-    "aka_title",
-    "cast_info",
-    "char_name",
-    "comp_cast_type",
-    "company_name",
-    "company_type",
-    "complete_cast",
-    "info_type",
-    "keyword",
-    "kind_type",
-    "link_type",
-    "movie_companies",
-    "movie_info",
-    "movie_info_idx",
-    "movie_keyword",
-    "movie_link",
-    "name",
-    "person_info",
-    "role_type",
-    "title",
-];
+/// Neutral fallback row count used when a table has no registered entry in `table_row_counts`.
+pub const DEFAULT_UNKNOWN_TABLE_ROWS: f64 = 100_000.0;
 
-/// Known table schema for TPC-H workload.
-pub const TPCH_TABLES: &[&str] = &[
-    "customer", "lineitem", "nation", "orders", "part", "partsupp", "region", "supplier",
-];
+pub use crate::benchmarks::{JOB_TABLES, TPCH_TABLES, default_table_rows};
 
 /// Known table alias mappings in JOB and TPC-H queries.
 pub fn alias_to_table_name(alias: &str) -> &str {
     crate::resolve_table_alias(alias)
-}
-
-/// Approximate base table row counts in JOB and TPC-H (used when no single-table estimate is available).
-pub fn default_table_rows(table: &str) -> f64 {
-    match table {
-        // JOB tables
-        "aka_name" => 901_343.0,
-        "aka_title" => 361_472.0,
-        "cast_info" => 36_244_344.0,
-        "char_name" => 3_140_339.0,
-        "comp_cast_type" => 4.0,
-        "company_name" => 234_997.0,
-        "company_type" => 4.0,
-        "complete_cast" => 135_086.0,
-        "info_type" => 113.0,
-        "keyword" => 134_170.0,
-        "kind_type" => 7.0,
-        "link_type" => 18.0,
-        "movie_companies" => 2_609_129.0,
-        "movie_info" => 14_835_720.0,
-        "movie_info_idx" => 1_380_035.0,
-        "movie_keyword" => 4_523_930.0,
-        "movie_link" => 29_997.0,
-        "name" => 4_167_491.0,
-        "person_info" => 2_963_664.0,
-        "role_type" => 12.0,
-        "title" => 2_528_312.0,
-        // TPC-H (SF 0.1)
-        "lineitem" => 600_572.0,
-        "orders" => 150_000.0,
-        "partsupp" => 80_000.0,
-        "part" => 20_000.0,
-        "customer" => 15_000.0,
-        "supplier" => 1_000.0,
-        "nation" => 25.0,
-        "region" => 5.0,
-        _ => 100_000.0,
-    }
 }
 
 /// A node in the join graph representing a table instance.
@@ -178,14 +115,20 @@ impl Default for JgmpFeaturizer {
 }
 
 impl JgmpFeaturizer {
+    /// Create a featurizer pre-populated for offline JOB / TPC-H benchmark and demo workloads.
+    ///
+    /// For generic schemas and online training, prefer [`JgmpFeaturizer::new_empty`] and supply
+    /// exact `table_row_counts` and catalog PK/FK constraints explicitly.
     pub fn new(bitmap_size: usize) -> Self {
         let mut table_to_id = HashMap::new();
         let mut id_to_table = vec![UNKNOWN_NAME.to_string()];
+        let mut table_row_counts = HashMap::new();
         for &t in JOB_TABLES.iter().chain(TPCH_TABLES.iter()) {
             if !table_to_id.contains_key(t) {
                 let id = id_to_table.len();
                 table_to_id.insert(t.to_string(), id);
                 id_to_table.push(t.to_string());
+                table_row_counts.insert(t.to_string(), default_table_rows(t));
             }
         }
 
@@ -202,7 +145,7 @@ impl JgmpFeaturizer {
             max_val: 16.0,
             selected_sample_indices: HashMap::new(),
             use_pg_estimates: false,
-            table_row_counts: HashMap::new(),
+            table_row_counts,
             primary_keys: HashMap::new(),
             foreign_keys: HashMap::new(),
             sample_ctx,
@@ -274,15 +217,15 @@ impl JgmpFeaturizer {
         (unseen_tables, unseen_joins)
     }
 
-    /// Return the base row count for `table`, preferring configured `table_row_counts`
-    /// over the built-in JOB/TPC-H fallback estimates.
+    /// Return the base row count for `table`, falling back to [`DEFAULT_UNKNOWN_TABLE_ROWS`]
+    /// when no exact count is registered in `table_row_counts`.
     pub fn table_rows(&self, table: &str) -> f64 {
         self.table_row_counts
             .get(table)
             .or_else(|| self.table_row_counts.get(&table.to_lowercase()))
             .copied()
             .filter(|&v| v.is_finite() && v > 0.0)
-            .unwrap_or_else(|| default_table_rows(table))
+            .unwrap_or(DEFAULT_UNKNOWN_TABLE_ROWS)
     }
 
     /// Register a primary-key column for `table` (case-insensitive).
@@ -694,24 +637,23 @@ impl JgmpFeaturizer {
         let mut fk_fk_joins: Vec<(usize, String, usize, String, String)> = Vec::new();
 
         let mut push_edge_pair = |edges: &mut Vec<JgmpEdge>,
-                                  src_idx: usize,
-                                  dst_idx: usize,
+                                  fk_idx: usize,
+                                  pk_idx: usize,
                                   join_id: usize,
                                   fwd_dir: f32,
                                   rev_dir: f32| {
-            let fwd_tag = fwd_dir > 0.5;
-            if seen_edges.insert((src_idx, dst_idx, join_id, fwd_tag)) {
+            if seen_edges.insert((fk_idx, pk_idx, join_id, true)) {
                 edges.push(JgmpEdge {
-                    src_node_idx: src_idx,
-                    dst_node_idx: dst_idx,
+                    src_node_idx: fk_idx,
+                    dst_node_idx: pk_idx,
                     join_id,
                     direction: fwd_dir,
                 });
             }
-            if seen_edges.insert((dst_idx, src_idx, join_id, !fwd_tag)) {
+            if seen_edges.insert((pk_idx, fk_idx, join_id, false)) {
                 edges.push(JgmpEdge {
-                    src_node_idx: dst_idx,
-                    dst_node_idx: src_idx,
+                    src_node_idx: pk_idx,
+                    dst_node_idx: fk_idx,
                     join_id,
                     direction: rev_dir,
                 });
@@ -1405,5 +1347,12 @@ mod tests {
         );
         assert_eq!(g2.nodes.len(), 3);
         assert_eq!(g2.nodes[2].alias, "__virtual_patients");
+    }
+
+    #[test]
+    fn empty_featurizer_does_not_use_imdb_row_counts() {
+        let feat = JgmpFeaturizer::new_empty(4);
+        assert_eq!(feat.table_rows("name"), DEFAULT_UNKNOWN_TABLE_ROWS);
+        assert_eq!(feat.table_rows("title"), DEFAULT_UNKNOWN_TABLE_ROWS);
     }
 }

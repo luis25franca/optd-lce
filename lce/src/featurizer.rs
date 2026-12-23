@@ -552,8 +552,10 @@ impl Featurizer {
         self.featurizer_type_idxs
             .insert("join_onehot".to_string(), (0, sorted_joins.len()));
 
-        // Real join column mapping
-        if self.join_col_map.is_empty() {
+        // Real join column mapping (only needed when `join_bitmap` is enabled).
+        // TODO: derive join-column equivalence classes from catalog constraints instead of
+        // falling back to offline JOB/TPC-H benchmark join maps.
+        if self.cfg.join_bitmap && self.join_col_map.is_empty() {
             self.join_col_map = if self.cfg.db_name.contains("tpch") {
                 crate::constants::build_join_map_tpch()
             } else {

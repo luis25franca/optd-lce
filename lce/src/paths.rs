@@ -14,6 +14,10 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
+// TODO: these default candidate paths exist for offline QueryRep/JOB/TPC-H demos and tests.
+// Move them behind a benchmark/demo feature or require explicit env/config overrides once all
+// offline loaders use self-describing checkpoints.
+
 /// Default relative candidate directories for table CSV samples.
 pub const DEFAULT_SAMPLE_DIRS: &[&str] = &[
     "data/tpch",
