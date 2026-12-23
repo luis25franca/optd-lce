@@ -1644,6 +1644,13 @@ impl CachedAnalysis for CardinalityEstimationV1 {
             && profile.equivalence_classes == equivalence_classes
             && !contradiction_changed
         {
+            #[cfg(feature = "lce")]
+            crate::lce::record_v1_estimate_if_recording(
+                ctx,
+                analyses,
+                operator,
+                profile.rows.value,
+            );
             return Ok(profile);
         }
 
@@ -1656,6 +1663,8 @@ impl CachedAnalysis for CardinalityEstimationV1 {
         if contradiction_changed {
             *mutable_profile = mutable_profile.cap_by_rows(Estimate::exact(0.0));
         }
+        #[cfg(feature = "lce")]
+        crate::lce::record_v1_estimate_if_recording(ctx, analyses, operator, profile.rows.value);
         Ok(profile)
     }
 }

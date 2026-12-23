@@ -552,7 +552,7 @@ pub fn shuffle(v: &mut [usize]) {
 
 fn normalise_col(featurizer: &Featurizer, col: &str) -> String {
     if !featurizer.cfg.feat_separate_alias && !featurizer.cfg.db_name.contains("synth") {
-        strip_digits(col)
+        crate::featurizer::strip_col_instance_digits(col)
     } else {
         col.to_string()
     }

@@ -294,7 +294,7 @@ pub fn extract_jgmp_flow_samples(
         let qreps = load_qdata(chunk);
         for qrep in &qreps {
             for (_, _, e) in qrep.join_graph.edges() {
-                jgmp_feat.get_or_register_join(&e.join_condition);
+                jgmp_feat.register_join_with_fk_expansion(&e.join_condition);
             }
 
             let fg = match FlowGraph::from_qrep(qrep, 0.0, 1.0, cost_model) {
@@ -373,12 +373,31 @@ pub fn train_jgmp(
     train_files: &[PathBuf],
     val_files: &[PathBuf],
 ) -> Result<JgmpTrainResult, Box<dyn std::error::Error>> {
-    let mut jgmp_feat = JgmpFeaturizer::new(cfg.jgmp_bitmap_size);
+    let mut jgmp_feat = if let Some(ref ctx) = cfg.sample_context {
+        let mut f = JgmpFeaturizer::new_empty(cfg.jgmp_bitmap_size);
+        f.sample_ctx = Some(std::sync::Arc::clone(ctx));
+        f
+    } else {
+        JgmpFeaturizer::new(cfg.jgmp_bitmap_size)
+    };
+    for (tbl, &rows) in &cfg.table_row_counts {
+        if rows.is_finite() && rows > 0.0 {
+            jgmp_feat
+                .table_row_counts
+                .insert(tbl.trim().to_lowercase(), rows);
+        }
+    }
     for t in &cfg.extra_tables {
         let norm = t.trim().to_lowercase();
         if !norm.is_empty() {
             jgmp_feat.register_table(&norm);
         }
+    }
+    for (table, col) in &cfg.primary_keys {
+        jgmp_feat.register_primary_key(table, col);
+    }
+    for (fk_table, fk_col, pk_table, pk_col) in &cfg.foreign_keys {
+        jgmp_feat.register_foreign_key(fk_table, fk_col, pk_table, pk_col);
     }
 
     if cfg.loss_type == LossType::FlowLoss {
@@ -952,6 +971,139 @@ mod tests {
             (relaxed.nodes[0].log_cardinality - expected).abs() < 1e-4,
             "expected {expected}, got {}",
             relaxed.nodes[0].log_cardinality
+        );
+    }
+
+    #[test]
+    fn offline_train_jgmp_applies_constraints_and_row_counts_before_training() {
+        let dir = std::env::temp_dir().join("optd_jgmp_offline_constraints_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let qrep_json = serde_json::json!({
+            "name": "q1",
+            "workload": "custom",
+            "template_name": "custom_tpl",
+            "join_graph": {
+                "directed": false,
+                "multigraph": false,
+                "graph": {},
+                "nodes": [
+                    {
+                        "id": "orders",
+                        "real_name": "orders",
+                        "pred_cols": [],
+                        "pred_types": [],
+                        "pred_vals": []
+                    },
+                    {
+                        "id": "reviews",
+                        "real_name": "reviews",
+                        "pred_cols": [],
+                        "pred_types": [],
+                        "pred_vals": []
+                    }
+                ],
+                "adjacency": [
+                    [
+                        {
+                            "id": "reviews",
+                            "join_condition": "orders.buyer_id = reviews.author_id"
+                        }
+                    ],
+                    [
+                        {
+                            "id": "orders",
+                            "join_condition": "orders.buyer_id = reviews.author_id"
+                        }
+                    ]
+                ]
+            },
+            "subset_graph": {
+                "directed": true,
+                "multigraph": false,
+                "graph": {},
+                "nodes": [
+                    {
+                        "id": ["orders", "reviews"],
+                        "cardinality": { "actual": 42.0, "expected": 40.0 }
+                    }
+                ],
+                "adjacency": [[]]
+            }
+        });
+        std::fs::write(
+            dir.join("q1.json"),
+            serde_json::to_string(&qrep_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut row_counts = std::collections::HashMap::new();
+        row_counts.insert("users".to_string(), 12_345.0);
+        row_counts.insert("orders".to_string(), 500.0);
+        row_counts.insert("reviews".to_string(), 300.0);
+
+        let cfg = EstimatorConfig {
+            train_dir: dir.clone(),
+            val_dir: dir.clone(),
+            train_samples: 10,
+            val_samples: 10,
+            random_split: false,
+            epochs: 1,
+            batch_size: 4,
+            lr: 1e-3,
+            log_every: 0,
+            model_type: ModelType::Jgmp,
+            jgmp_bitmap_size: 4,
+            device: Device::Cpu,
+            sample_context: Some(std::sync::Arc::new(
+                crate::sample_evaluator::SampleContext::default(),
+            )),
+            table_row_counts: row_counts,
+            primary_keys: vec![("users".to_string(), "user_pk".to_string())],
+            foreign_keys: vec![
+                (
+                    "orders".to_string(),
+                    "buyer_id".to_string(),
+                    "users".to_string(),
+                    "user_pk".to_string(),
+                ),
+                (
+                    "reviews".to_string(),
+                    "author_id".to_string(),
+                    "users".to_string(),
+                    "user_pk".to_string(),
+                ),
+            ],
+            ..Default::default()
+        };
+
+        let train_files = vec![dir.join("q1.json")];
+        let res = train_jgmp(&cfg, &train_files, &train_files).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let num_joins = res.model_cfg.jgmp_cfg.as_ref().unwrap().num_joins;
+        let g = res.jgmp_featurizer.featurize_query(
+            &["orders".to_string(), "reviews".to_string()],
+            &[],
+            &["orders.buyer_id = reviews.author_id".to_string()],
+            0.0,
+        );
+        assert_eq!(g.nodes.len(), 3, "expected virtual PK node for users");
+        let virt = g
+            .nodes
+            .iter()
+            .find(|n| n.alias == "__virtual_users")
+            .expect("virtual users node");
+        assert!((virt.log_cardinality - 12_345.0f64.ln() as f32).abs() < 1e-3);
+        assert!(g.edges.iter().any(|e| (e.direction - 1.0).abs() < 1e-6));
+        assert!(g.edges.iter().any(|e| (e.direction - 0.0).abs() < 1e-6));
+        assert!(
+            g.edges
+                .iter()
+                .all(|e| e.join_id > 0 && e.join_id < num_joins),
+            "all expanded FK->PK edges must have valid join_id < {num_joins}: {:?}",
+            g.edges
         );
     }
 }

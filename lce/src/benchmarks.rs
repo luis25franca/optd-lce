@@ -143,6 +143,21 @@ pub fn resolve_table_alias(alias: &str) -> &str {
     }
 }
 
+/// Returns whether an unqualified column name matches a known TPC-H table prefix.
+pub fn is_tpch_column_for_table(table_name: &str, col: &str) -> bool {
+    match table_name {
+        "lineitem" => col.starts_with("l_"),
+        "orders" => col.starts_with("o_"),
+        "customer" => col.starts_with("c_"),
+        "part" => col.starts_with("p_") && !col.starts_with("ps_"),
+        "partsupp" => col.starts_with("ps_"),
+        "supplier" => col.starts_with("s_"),
+        "nation" => col.starts_with("n_"),
+        "region" => col.starts_with("r_"),
+        _ => false,
+    }
+}
+
 /// Approximate base-table row counts for JOB and TPC-H (SF 0.1), used only as a fallback
 /// when callers do not provide exact `table_row_counts`.
 pub fn default_table_rows(table: &str) -> f64 {

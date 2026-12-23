@@ -62,18 +62,7 @@ pub struct JgmpGraph {
     pub target_cardinality: f32,
 }
 
-type PgSingleTableFn = Arc<dyn Fn(&str, &[Predicate]) -> Option<f64> + Send + Sync>;
 type NodeFeatureCache = Arc<std::sync::RwLock<HashMap<String, (Vec<f32>, f32)>>>;
-
-/// Optional callback estimating filtered single-table row count (`PostgreSQL EXPLAIN`).
-#[derive(Clone)]
-pub struct PgSingleTableEstimator(pub PgSingleTableFn);
-
-impl std::fmt::Debug for PgSingleTableEstimator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PgSingleTableEstimator(<fn>)")
-    }
-}
 
 /// Featurizer configuration and state for JGMP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,8 +78,6 @@ pub struct JgmpFeaturizer {
     pub max_val: f64,
     #[serde(default)]
     pub selected_sample_indices: HashMap<String, Vec<usize>>,
-    #[serde(default)]
-    pub use_pg_estimates: bool,
     /// Optional exact base-table row counts overriding hardcoded JOB/TPC-H defaults.
     #[serde(default)]
     pub table_row_counts: HashMap<String, f64>,
@@ -102,8 +89,6 @@ pub struct JgmpFeaturizer {
     pub foreign_keys: HashMap<String, (String, String)>,
     #[serde(skip)]
     pub sample_ctx: Option<Arc<SampleContext>>,
-    #[serde(skip)]
-    pub pg_single_table_estimator: Option<PgSingleTableEstimator>,
     #[serde(skip)]
     pub node_feature_cache: NodeFeatureCache,
 }
@@ -144,12 +129,10 @@ impl JgmpFeaturizer {
             min_val: 0.0,
             max_val: 16.0,
             selected_sample_indices: HashMap::new(),
-            use_pg_estimates: false,
             table_row_counts,
             primary_keys: HashMap::new(),
             foreign_keys: HashMap::new(),
             sample_ctx,
-            pg_single_table_estimator: None,
             node_feature_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
@@ -166,12 +149,10 @@ impl JgmpFeaturizer {
             min_val: 0.0,
             max_val: 16.0,
             selected_sample_indices: HashMap::new(),
-            use_pg_estimates: false,
             table_row_counts: HashMap::new(),
             primary_keys: HashMap::new(),
             foreign_keys: HashMap::new(),
             sample_ctx: None,
-            pg_single_table_estimator: None,
             node_feature_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
     }
@@ -404,17 +385,9 @@ impl JgmpFeaturizer {
                     true
                 } else {
                     let col = parts[0];
-                    match table_name {
-                        "lineitem" => col.starts_with("l_"),
-                        "orders" => col.starts_with("o_"),
-                        "customer" => col.starts_with("c_"),
-                        "part" => col.starts_with("p_") && !col.starts_with("ps_"),
-                        "partsupp" => col.starts_with("ps_"),
-                        "supplier" => col.starts_with("s_"),
-                        "nation" => col.starts_with("n_"),
-                        "region" => col.starts_with("r_"),
-                        _ => parts[0] == alias || parts[0] == table_name,
-                    }
+                    crate::benchmarks::is_tpch_column_for_table(table_name, col)
+                        || col == alias
+                        || col == table_name
                 }
             })
             .cloned()
@@ -561,12 +534,7 @@ impl JgmpFeaturizer {
                 .map(|p| format!("{}:{}:{:?}", p.column, p.operator, p.value))
                 .collect();
             pred_parts.sort();
-            let cache_key = format!(
-                "{}|{}|{}",
-                table_name,
-                self.use_pg_estimates,
-                pred_parts.join("&&")
-            );
+            let cache_key = format!("{}|{}", table_name, pred_parts.join("&&"));
             let cached = self
                 .node_feature_cache
                 .read()
@@ -580,11 +548,6 @@ impl JgmpFeaturizer {
                 let base_rows = self.table_rows(table_name);
                 let est_rows = if local_preds.is_empty() {
                     base_rows
-                } else if self.use_pg_estimates
-                    && let Some(ref pg_est) = self.pg_single_table_estimator
-                    && let Some(pg_rows) = (pg_est.0)(table_name, &local_preds)
-                {
-                    pg_rows.max(1.0)
                 } else if let Some(ref ctx) = self.sample_ctx
                     && let Some(sample) = ctx.samples.get(table_name)
                 {
@@ -1120,12 +1083,12 @@ pub fn extract_jgmp_samples(
 ) -> Vec<JgmpGraph> {
     let mut all_graphs = Vec::new();
 
-    // Pass 1: collect join vocabulary across all files
+    // Pass 1: collect join vocabulary across all files (including FK-FK expansions)
     for chunk in files.chunks(file_chunk) {
         let qreps = load_qdata(chunk);
         for qrep in &qreps {
             for (_, _, edge) in qrep.join_graph.edges() {
-                featurizer.get_or_register_join(&edge.join_condition);
+                featurizer.register_join_with_fk_expansion(&edge.join_condition);
             }
         }
     }

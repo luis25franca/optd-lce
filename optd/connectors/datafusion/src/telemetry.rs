@@ -97,42 +97,89 @@ pub struct TableNameResolver {
     /// Maps `Arc::as_ptr(&provider.schema()) as usize` to the unique registered table name
     /// (`None` when multiple tables share the exact same `Arc<Schema>` pointer).
     schema_ptrs: HashMap<usize, Option<String>>,
+    /// Maps a `MemTable`'s first non-empty batch first-column `Arc` pointer to its unique
+    /// registered table name, disambiguating tables that share the same `Arc<Schema>`.
+    batch_ptrs: HashMap<usize, Option<String>>,
+}
+
+fn first_batch_col_ptr(batches: &[datafusion::arrow::record_batch::RecordBatch]) -> Option<usize> {
+    for batch in batches {
+        if batch.num_columns() > 0 {
+            return Some(Arc::as_ptr(batch.column(0)) as *const () as usize);
+        }
+    }
+    None
 }
 
 impl TableNameResolver {
-    /// Inspects all registered tables in `datafusion.public` to build a resolver.
+    /// Inspects all registered tables across all catalogs and schemas (skipping
+    /// `information_schema`) to build a resolver.
     pub async fn from_session(session: &SessionContext) -> Self {
+        if has_dynamic_filters_enabled(&session.copied_config()) {
+            eprintln!(
+                "[LCE] WARNING: DataFusion dynamic filter pushdown is enabled on this session; \
+                 collected telemetry labels may be undercounted. Call `disable_dynamic_filters` \
+                 before creating the session for label collection."
+            );
+        }
+
         let mut path_prefixes: Vec<(String, String)> = Vec::new();
         let mut schema_ptrs: HashMap<usize, Option<String>> = HashMap::new();
+        let mut batch_ptrs: HashMap<usize, Option<String>> = HashMap::new();
 
-        let Some(schema) = session
-            .catalog("datafusion")
-            .and_then(|cat| cat.schema("public"))
-        else {
-            return Self::default();
-        };
-
-        for table_name in schema.table_names() {
-            let Ok(Some(provider)) = schema.table(&table_name).await else {
+        for cat_name in session.catalog_names() {
+            let Some(catalog) = session.catalog(&cat_name) else {
                 continue;
             };
-            if let Some(listing) =
-                provider.downcast_ref::<datafusion::datasource::listing::ListingTable>()
-            {
-                for url in listing.table_paths() {
-                    let prefix = url.prefix().as_ref().trim_matches('/').to_string();
-                    path_prefixes.push((prefix, table_name.clone()));
+            for schema_name in catalog.schema_names() {
+                if schema_name.eq_ignore_ascii_case("information_schema") {
+                    continue;
                 }
-            } else {
-                let ptr = Arc::as_ptr(&provider.schema()) as usize;
-                schema_ptrs
-                    .entry(ptr)
-                    .and_modify(|existing| {
-                        if existing.as_deref() != Some(table_name.as_str()) {
-                            *existing = None;
+                let Some(schema) = catalog.schema(&schema_name) else {
+                    continue;
+                };
+                for table_name in schema.table_names() {
+                    let Ok(Some(provider)) = schema.table(&table_name).await else {
+                        continue;
+                    };
+                    if let Some(listing) =
+                        provider.downcast_ref::<datafusion::datasource::listing::ListingTable>()
+                    {
+                        for url in listing.table_paths() {
+                            let prefix = url.prefix().as_ref().trim_matches('/').to_string();
+                            path_prefixes.push((prefix, table_name.clone()));
                         }
-                    })
-                    .or_insert_with(|| Some(table_name.clone()));
+                    } else {
+                        let ptr = Arc::as_ptr(&provider.schema()) as usize;
+                        schema_ptrs
+                            .entry(ptr)
+                            .and_modify(|existing| {
+                                if existing.as_deref() != Some(table_name.as_str()) {
+                                    *existing = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(table_name.clone()));
+
+                        if let Some(mem) =
+                            provider.downcast_ref::<datafusion::datasource::MemTable>()
+                        {
+                            for partition in &mem.batches {
+                                let guard = partition.read().await;
+                                if let Some(bptr) = first_batch_col_ptr(&guard) {
+                                    batch_ptrs
+                                        .entry(bptr)
+                                        .and_modify(|existing| {
+                                            if existing.as_deref() != Some(table_name.as_str()) {
+                                                *existing = None;
+                                            }
+                                        })
+                                        .or_insert_with(|| Some(table_name.clone()));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -140,6 +187,7 @@ impl TableNameResolver {
         Self {
             path_prefixes,
             schema_ptrs,
+            batch_ptrs,
         }
     }
 
@@ -164,6 +212,11 @@ impl TableNameResolver {
     /// Resolves a non-listing provider schema `Arc` pointer to its unique registered table name.
     pub fn resolve_schema_ptr(&self, ptr: usize) -> Option<&str> {
         self.schema_ptrs.get(&ptr).and_then(|v| v.as_deref())
+    }
+
+    /// Resolves a `MemTable` first-column batch pointer to its unique registered table name.
+    pub fn resolve_batch_ptr(&self, ptr: usize) -> Option<&str> {
+        self.batch_ptrs.get(&ptr).and_then(|v| v.as_deref())
     }
 }
 
@@ -212,7 +265,11 @@ pub enum LceModelKind {
 /// Only for benchmark/demo workloads that use shorthand aliases; generic online training
 /// resolves canonical registered table names directly via `LceFeatureExtractor` and
 /// [`TableNameResolver`].
-pub fn register_standard_aliases_for_tables(featurizer: &mut Featurizer, active_tables: &[String]) {
+#[cfg(test)]
+pub(crate) fn register_standard_aliases_for_tables(
+    featurizer: &mut Featurizer,
+    active_tables: &[String],
+) {
     let active_set: HashSet<String> = active_tables
         .iter()
         .map(|t| t.trim().to_ascii_lowercase())
@@ -547,7 +604,7 @@ impl OnlineLceTrainer {
 
                 for j in &sub.joins {
                     let real_j = featurizer.join_str_to_real_join(j);
-                    let norm_join = strip_digits_local(&real_j);
+                    let norm_join = lce::featurizer::strip_join_instance_digits(&real_j);
                     let mut parts: Vec<&str> = norm_join.split('=').collect();
                     parts.sort();
                     let key_join = parts.join(",");
@@ -909,28 +966,6 @@ pub fn build_query_experience_from_raw_telemetry(
     )
 }
 
-/// Extracts a [`QueryExperience`] from an executed local DataFusion physical plan.
-pub fn extract_live_query_experience(
-    plan: &Arc<dyn ExecutionPlan>,
-    query_name: &str,
-    featurizer: &Featurizer,
-    root_row_count: usize,
-    timestamp: u64,
-) -> QueryExperience {
-    let raw = collect_raw_query_telemetry(plan, root_row_count);
-    build_query_experience_from_raw_telemetry(&raw, query_name, featurizer, timestamp)
-}
-
-/// Traverses the physical plan tree and appends discovered subtrees to `out`.
-pub fn collect_subtree_telemetry(
-    plan: &Arc<dyn ExecutionPlan>,
-    out: &mut Vec<SubtreeTelemetry>,
-) -> SubtreeTelemetry {
-    let mut telem = collect_subtree_telemetry_inner(plan, out, false, None).telem;
-    canonicalize_telemetry(&mut telem);
-    telem
-}
-
 fn collect_subtree_telemetry_inner(
     plan: &Arc<dyn ExecutionPlan>,
     out: &mut Vec<SubtreeTelemetry>,
@@ -947,9 +982,10 @@ fn collect_subtree_telemetry_inner(
     let mut child_states = Vec::with_capacity(children.len());
     let mut current = SubtreeTelemetry::default();
 
-    let is_hash_join = any.downcast_ref::<HashJoinExec>().is_some();
+    let is_hash_or_nl_join = any.downcast_ref::<HashJoinExec>().is_some()
+        || any.downcast_ref::<NestedLoopJoinExec>().is_some();
     let mut build_empty = false;
-    if is_hash_join && children.len() == 2 {
+    if is_hash_or_nl_join && children.len() == 2 {
         let left_state =
             collect_subtree_telemetry_inner(children[0], out, node_incomplete, resolver);
         build_empty = output_rows_or_zero(children[0]) == 0.0;
@@ -1132,7 +1168,8 @@ fn collect_subtree_telemetry_inner(
         let left = iter.next().expect("NestedLoopJoinExec left child");
         let mut right = iter.next().expect("NestedLoopJoinExec right child");
         let mut join_unsupported = unsupported || *nlj_exec.join_type() != DFJoinType::Inner;
-        let join_incomplete = node_incomplete || left.incomplete || right.incomplete;
+        let join_incomplete =
+            node_incomplete || left.incomplete || (right.incomplete && !build_empty);
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
@@ -1326,10 +1363,6 @@ fn push_canonical_join(joins: &mut Vec<String>, c1: String, c2: String) {
     push_unique(joins, join_str);
 }
 
-fn strip_digits_local(s: &str) -> String {
-    s.chars().filter(|c| !c.is_ascii_digit()).collect()
-}
-
 fn rewrite_qualified_alias(col: &str, renames: &HashMap<String, String>) -> String {
     if let Some((prefix, rest)) = col.split_once('.')
         && let Some(new_prefix) = renames.get(prefix)
@@ -1457,6 +1490,15 @@ fn extract_datasource_state(
             let ptr = Arc::as_ptr(&msc.original_schema()) as usize;
             if let Some(resolved) = resolver.resolve_schema_ptr(ptr) {
                 table_name = Some(resolved.to_string());
+            } else {
+                for partition in msc.partitions() {
+                    if let Some(bptr) = first_batch_col_ptr(partition)
+                        && let Some(resolved) = resolver.resolve_batch_ptr(bptr)
+                    {
+                        table_name = Some(resolved.to_string());
+                        break;
+                    }
+                }
             }
         }
     }
@@ -3089,5 +3131,222 @@ mod tests {
         assert_eq!(retrained_count, 3);
         optd_core::lce::lce_global_state().set_estimator(None);
         optd_core::lce::set_use_lce(false);
+    }
+
+    #[test]
+    fn test_online_trainer_preserves_column_digits_in_joins_and_predicates() {
+        let _guard = lce_test_lock().blocking_lock();
+        let raw = RawQueryTelemetry {
+            subtrees: vec![
+                SubtreeTelemetry {
+                    tables: vec!["t".to_string(), "u".to_string()],
+                    joins: vec!["t.k1 = u.k1".to_string()],
+                    predicates: vec![Predicate {
+                        column: "t.k1".to_string(),
+                        operator: "=".to_string(),
+                        value: PredicateValue::Int(10),
+                    }],
+                    actual_rows: 5.0,
+                },
+                SubtreeTelemetry {
+                    tables: vec!["t".to_string(), "u".to_string()],
+                    joins: vec!["t.k1 = u.k2".to_string()],
+                    predicates: vec![Predicate {
+                        column: "u.k2".to_string(),
+                        operator: "=".to_string(),
+                        value: PredicateValue::Int(20),
+                    }],
+                    actual_rows: 8.0,
+                },
+            ],
+            plan_has_limit: false,
+        };
+        let trainer = OnlineLceTrainer::new(
+            LceModelKind::MscnSampleBm,
+            vec!["t".to_string(), "u".to_string()],
+            Arc::new(SampleContext::default()),
+            HashMap::new(),
+            100,
+            10,
+        );
+        let feat = trainer.build_featurizer_from_telemetry(&[("q1", &raw)]);
+        assert!(feat.joins.contains("t.k1,u.k1"), "joins: {:?}", feat.joins);
+        assert!(feat.joins.contains("t.k1,u.k2"), "joins: {:?}", feat.joins);
+        assert!(feat.column_stats.contains_key("t.k1"));
+        assert!(feat.column_stats.contains_key("u.k2"));
+
+        let fd1 = feat.get_features_from_json(
+            None,
+            &["t".into(), "u".into()],
+            &[],
+            &["t.k1 = u.k1".into()],
+        );
+        let fd2 = feat.get_features_from_json(
+            None,
+            &["t".into(), "u".into()],
+            &[],
+            &["t.k1 = u.k2".into()],
+        );
+        assert_eq!(fd1.unseen_joins, 0);
+        assert_eq!(fd2.unseen_joins, 0);
+        assert_ne!(fd1.join, fd2.join);
+    }
+
+    #[tokio::test]
+    async fn test_table_name_resolver_handles_shared_memtable_schema_and_non_public_schema() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::catalog::MemorySchemaProvider;
+        use datafusion::datasource::MemTable;
+        use datafusion::prelude::SessionConfig;
+        use datafusion_catalog::SchemaProvider;
+
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig::default()),
+        );
+        let session = SessionContext::new_with_config(cfg);
+
+        // Two MemTables sharing the exact same Arc<Schema>.
+        let shared_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let batch_a = RecordBatch::try_new(
+            Arc::clone(&shared_schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let batch_b = RecordBatch::try_new(
+            Arc::clone(&shared_schema),
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+        )
+        .unwrap();
+        session
+            .register_table(
+                "mem_a",
+                Arc::new(
+                    MemTable::try_new(Arc::clone(&shared_schema), vec![vec![batch_a]]).unwrap(),
+                ),
+            )
+            .unwrap();
+        session
+            .register_table(
+                "mem_b",
+                Arc::new(
+                    MemTable::try_new(Arc::clone(&shared_schema), vec![vec![batch_b]]).unwrap(),
+                ),
+            )
+            .unwrap();
+
+        // Table in a non-`public` schema.
+        let analytics = Arc::new(MemorySchemaProvider::new());
+        let batch_s = RecordBatch::try_new(
+            Arc::clone(&shared_schema),
+            vec![Arc::new(Int64Array::from(vec![100, 200, 300, 400]))],
+        )
+        .unwrap();
+        analytics
+            .register_table(
+                "events".to_string(),
+                Arc::new(
+                    MemTable::try_new(Arc::clone(&shared_schema), vec![vec![batch_s]]).unwrap(),
+                ),
+            )
+            .unwrap();
+        session
+            .catalog("datafusion")
+            .unwrap()
+            .register_schema("analytics", analytics)
+            .unwrap();
+
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+        for (sql, expected_tbl, expected_rows) in [
+            ("SELECT id FROM mem_a", "mem_a", 2.0),
+            ("SELECT id FROM mem_b", "mem_b", 3.0),
+            ("SELECT id FROM analytics.events", "events", 4.0),
+        ] {
+            let exec = runner.plan_and_execute_sql(sql).await.unwrap();
+            let raw = collect_raw_query_telemetry_with_resolver(
+                &exec.physical_plan,
+                exec.row_count,
+                Some(&resolver),
+            );
+            assert!(
+                raw.subtrees
+                    .iter()
+                    .any(|s| s.tables == vec![expected_tbl.to_string()]
+                        && (s.actual_rows - expected_rows).abs() < 1e-6),
+                "expected {expected_tbl} with {expected_rows} rows for `{sql}`, got {:?}",
+                raw.subtrees
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_nested_loop_join_empty_build_side_suppresses_probe_label() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        use datafusion::physical_plan::collect;
+        use datafusion::prelude::SessionConfig;
+
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig::default()),
+        );
+        let session = SessionContext::new_with_config(cfg);
+
+        let ls = Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false)]));
+        let rs = Arc::new(Schema::new(vec![Field::new("b", DataType::Int64, false)]));
+        session
+            .register_table(
+                "lhs_empty",
+                Arc::new(
+                    MemTable::try_new(ls.clone(), vec![vec![RecordBatch::new_empty(ls)]]).unwrap(),
+                ),
+            )
+            .unwrap();
+        session
+            .register_table(
+                "rhs_nonempty",
+                Arc::new(
+                    MemTable::try_new(
+                        rs.clone(),
+                        vec![vec![
+                            RecordBatch::try_new(
+                                rs,
+                                vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+                            )
+                            .unwrap(),
+                        ]],
+                    )
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+
+        let df = session
+            .sql("SELECT lhs_empty.a, rhs_nonempty.b FROM lhs_empty JOIN rhs_nonempty ON lhs_empty.a < rhs_nonempty.b")
+            .await
+            .unwrap();
+        let plan = df.create_physical_plan().await.unwrap();
+        let batches = collect(Arc::clone(&plan), session.task_ctx())
+            .await
+            .unwrap();
+        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, 0);
+
+        let resolver = TableNameResolver::from_session(&session).await;
+        let raw = collect_raw_query_telemetry_with_resolver(&plan, total_rows, Some(&resolver));
+        assert!(
+            raw.subtrees
+                .iter()
+                .all(|s| s.tables != vec!["rhs_nonempty".to_string()]),
+            "unread probe side under empty NLJ build side must not be recorded: {:?}",
+            raw.subtrees
+        );
     }
 }

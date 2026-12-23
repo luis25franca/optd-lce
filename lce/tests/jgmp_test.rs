@@ -442,8 +442,6 @@ fn test_jgmp_fs_fk_canonicalization_connected_components_and_monotonicity() {
             .expect("FS indices should be fitted for title")
             .is_empty()
     );
-    // Opt-in PG estimate stays off by default.
-    assert!(!feat.use_pg_estimates);
 
     // Filtered node gets lower log_cardinality than unfiltered base table.
     feat.register_primary_key("title", "id");

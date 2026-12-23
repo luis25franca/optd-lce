@@ -79,6 +79,15 @@ pub struct EstimatorConfig {
     /// Optional catalog table names to pre-register in the featurizer vocabulary
     /// (schema-only; no test labels or predicates are leaked).
     pub extra_tables: Vec<String>,
+    /// Optional in-memory table sample context used during training and inference.
+    /// When `Some`, training avoids probing CSV sample directories on disk.
+    pub sample_context: Option<std::sync::Arc<crate::sample_evaluator::SampleContext>>,
+    /// Optional exact base-table row counts installed on `JgmpFeaturizer` before training.
+    pub table_row_counts: HashMap<String, f64>,
+    /// Optional single-column primary keys `(table, column)` installed on `JgmpFeaturizer` before training.
+    pub primary_keys: Vec<(String, String)>,
+    /// Optional single-column foreign keys `(fk_table, fk_col, pk_table, pk_col)` installed on `JgmpFeaturizer` before training.
+    pub foreign_keys: Vec<(String, String, String, String)>,
 }
 
 pub(super) fn default_loss_type() -> LossType {
@@ -193,6 +202,10 @@ impl Default for EstimatorConfig {
                 .unwrap_or(crate::jgmp_featurizer::DEFAULT_BITMAP_SIZE),
             selfsupervised_factor: default_selfsupervised_factor(),
             extra_tables: Vec::new(),
+            sample_context: None,
+            table_row_counts: HashMap::new(),
+            primary_keys: Vec::new(),
+            foreign_keys: Vec::new(),
         }
     }
 }

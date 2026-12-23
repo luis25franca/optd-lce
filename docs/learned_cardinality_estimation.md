@@ -187,8 +187,10 @@ log-cardinality space with AdamW:
    56 physical plans (`DataSourceExec`, `FilterExec`, `HashJoinExec`, `NestedLoopJoinExec`,
    `CrossJoinExec`, `ProjectionExec`), disambiguating self-join children with `<table>_{k}`
    to match `LceFeatureExtractor`, and emitting `(tables, joins, predicates, actual_rows)` for
-   SPJ inner-join subtrees while excluding non-inner joins, `AggregateExec`, and limit
-   ancestors (valid child subtrees underneath them are still collected).
+   SPJ inner-join subtrees while excluding non-inner joins, limit/`fetch` ancestors (subtrees
+   under a limit/`fetch` are discarded because their row counts are truncated), empty build-side
+   probe subtrees, and `AggregateExec` (valid child subtrees underneath `AggregateExec` and
+   non-inner joins are still collected).
 3. **Training (`OnlineLceTrainer`):** Maintains a bounded Algorithm R reservoir
    (`raw_reservoir`, capped at `capacity`), builds a cold-start MSCN
    (`sample_bitmap = true`, `feat_onlyseen_preds = false`, `sample_bitmap_num = 16`,
@@ -421,10 +423,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - **Single-column PK/FK constraints only:** `extract_catalog_key_constraints` skips composite
   unique/foreign keys because `JgmpFeaturizer` keys relationships by single `(table, column)`
   pairs.
-- **Unknown column profiles on LCE hits:** `LceCardinalityEstimation` emits
-  `CardinalityProfile::unknown_for_columns` rather than cloning and rescaling V1 column
-  profiles to keep join-enumeration overhead low. Downstream operators such as `Aggregation`,
-  `Limit`, and non-inner joins fall through to `CardinalityEstimationV1`.
+- **Unknown column profiles on inner-join LCE hits:** Inner-join SPJ subplans emit
+  `CardinalityProfile::unknown_for_columns` to keep join-enumeration overhead low. Downstream
+  operators outside SPJ scope (`Aggregation`, `Limit`, and non-inner joins) lazily reconstruct
+  and rescale V1 column profiles via `resolve_child_profile_for_downstream` to match the
+  LCE-estimated child row count.
 - **Online `FlowLoss`:** `FlowLoss` is implemented for offline QueryRep training and replay
   entries with attached `FlowGraph`s, but `build_query_experience_from_raw_telemetry` in
   `telemetry.rs` does not yet construct a `FlowGraph` from DataFusion execution telemetry.

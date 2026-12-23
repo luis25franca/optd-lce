@@ -315,7 +315,11 @@ impl CardinalityEstimator {
         }
 
         // Pass 1: featurizer statistics.
-        let mut featurizer = Featurizer::new(cfg.featurizer.clone());
+        let mut featurizer = if cfg.sample_context.is_some() {
+            Featurizer::new_with_sample_context(cfg.featurizer.clone(), cfg.sample_context.clone())
+        } else {
+            Featurizer::new(cfg.featurizer.clone())
+        };
         let all_files: Vec<PathBuf> = if cfg.train_dir == cfg.val_dir {
             train_files.clone()
         } else {
@@ -886,7 +890,11 @@ impl CardinalityEstimator {
         let val_files = collect_json_files(&cfg.val_dir);
         let res = crate::jgmp_training::train_jgmp(&cfg, &train_files, &val_files)?;
 
-        let dummy_feat = Featurizer::new(cfg.featurizer.clone());
+        let dummy_feat = if cfg.sample_context.is_some() {
+            Featurizer::new_with_sample_context(cfg.featurizer.clone(), cfg.sample_context.clone())
+        } else {
+            Featurizer::new(cfg.featurizer.clone())
+        };
         let mut estimator = Self::from_parts(
             res.model,
             dummy_feat,

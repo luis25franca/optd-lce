@@ -416,17 +416,6 @@ fn median_and_spread(vals: &[f64]) -> (f64, Option<f64>, Option<f64>) {
     (med, Some(min), Some(max))
 }
 
-fn install_session_metadata(
-    est: &mut lce::estimator::CardinalityEstimator,
-    strategy: BenchmarkStrategy,
-    sample_meta: &crate::telemetry::SampleMetadata,
-) {
-    est.set_sample_context(Arc::clone(&sample_meta.sample_context));
-    if matches!(strategy, BenchmarkStrategy::Jgmp) && !sample_meta.table_row_counts.is_empty() {
-        est.set_jgmp_table_row_counts(sample_meta.table_row_counts.clone());
-    }
-}
-
 fn new_session(memory_limit_mb: usize) -> Result<SessionContext, Box<dyn Error>> {
     let cfg = crate::telemetry::disable_dynamic_filters(
         SessionConfig::new()
@@ -438,6 +427,33 @@ fn new_session(memory_limit_mb: usize) -> Result<SessionContext, Box<dyn Error>>
         .with_memory_pool(Arc::new(GreedyMemoryPool::new(pool_bytes)))
         .build_arc()?;
     Ok(SessionContext::new_with_config_rt(cfg, runtime))
+}
+
+fn score_query_recorder(
+    reference: Option<&ReferenceSubplans>,
+    recorder: Option<EstimateRecorder>,
+    query_name: &str,
+    summary: &mut StrategySummary,
+) {
+    if let (Some(ref_subplans), Some(rec)) = (reference, recorder)
+        && let Some(refs) = ref_subplans.per_query.get(query_name)
+    {
+        let recorded = rec
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if recorded.is_empty() {
+            return;
+        }
+        let (qerrs, by_sig) = score_recorded_estimates(refs, &recorded);
+        summary.covered_subplans += qerrs.len();
+        summary.q_errors.extend(qerrs);
+        for (sig, qe) in by_sig {
+            summary
+                .q_errors_by_key
+                .insert((query_name.to_string(), sig), qe);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,6 +483,10 @@ async fn evaluate_queries<F>(
         let result = tokio::time::timeout(timeout, runner.plan_and_execute_sql(&q.sql)).await;
         runner.set_estimate_recorder(None);
 
+        if record_summary {
+            score_query_recorder(reference, recorder, &q.name, summary);
+        }
+
         match result {
             Ok(Ok(exec)) => {
                 let raw = collect_raw_query_telemetry_with_resolver(
@@ -475,20 +495,6 @@ async fn evaluate_queries<F>(
                     Some(resolver),
                 );
                 if record_summary {
-                    if let (Some(ref_subplans), Some(rec)) = (reference, recorder)
-                        && let Some(refs) = ref_subplans.per_query.get(&q.name)
-                    {
-                        let recorded = rec
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clone();
-                        let (qerrs, by_sig) = score_recorded_estimates(refs, &recorded);
-                        summary.covered_subplans += qerrs.len();
-                        summary.q_errors.extend(qerrs);
-                        for (sig, qe) in by_sig {
-                            summary.q_errors_by_key.insert((q.name.clone(), sig), qe);
-                        }
-                    }
                     summary.ok += 1;
                     summary.opt_time += exec.opt_time;
                     summary.exec_time += exec.exec_time;
@@ -693,7 +699,8 @@ pub async fn run_lce_benchmark(
         cfg.data_dir.display()
     );
 
-    let base_session = new_session(cfg.memory_limit_mb)?;
+    let ref_mem_mb = cfg.memory_limit_mb.max(4096);
+    let base_session = new_session(ref_mem_mb)?;
     let registered_tables =
         register_parquet_tables_from_dir(&base_session, table_list, &cfg.data_dir).await?;
     let sample_start = Instant::now();
@@ -868,12 +875,14 @@ pub async fn run_lce_benchmark(
                                 ..Default::default()
                             },
                             extra_tables: registered_tables.clone(),
+                            sample_context: Some(Arc::clone(&sample_meta.sample_context)),
+                            table_row_counts: sample_meta.table_row_counts.clone(),
+                            primary_keys: dataset_pks.clone(),
+                            foreign_keys: dataset_fks.clone(),
                             ..Default::default()
                         };
                         let t0 = Instant::now();
                         let mut est = lce::estimator::CardinalityEstimator::train(est_cfg)?;
-                        install_session_metadata(&mut est, strategy, &sample_meta);
-                        est.set_jgmp_constraints(&dataset_pks, &dataset_fks);
                         est.set_check_experience(false);
                         est.set_fallback_unseen(false);
                         est.clear_cache();
@@ -1351,6 +1360,12 @@ pub async fn train_and_save_dataset_models(
 
         let t0 = Instant::now();
         let (train_queries, metrics) = if let Some(ref train_dir) = cfg.train_json_dir {
+            let dataset_constraints = match cfg.dataset {
+                BenchmarkDataset::Job => crate::setup::job_key_constraints(),
+                BenchmarkDataset::Tpch => crate::setup::tpch_key_constraints(),
+            };
+            let (dataset_pks, dataset_fks) =
+                crate::setup::key_constraint_pairs(&dataset_constraints);
             let est_cfg = lce::estimator::EstimatorConfig {
                 train_dir: train_dir.clone(),
                 val_dir: train_dir.clone(),
@@ -1373,17 +1388,13 @@ pub async fn train_and_save_dataset_models(
                     ..Default::default()
                 },
                 extra_tables: registered_tables.clone(),
+                sample_context: Some(Arc::clone(&sample_meta.sample_context)),
+                table_row_counts: sample_meta.table_row_counts.clone(),
+                primary_keys: dataset_pks,
+                foreign_keys: dataset_fks,
                 ..Default::default()
             };
             let mut est = lce::estimator::CardinalityEstimator::train(est_cfg)?;
-            install_session_metadata(&mut est, strategy, &sample_meta);
-            let dataset_constraints = match cfg.dataset {
-                BenchmarkDataset::Job => crate::setup::job_key_constraints(),
-                BenchmarkDataset::Tpch => crate::setup::tpch_key_constraints(),
-            };
-            let (dataset_pks, dataset_fks) =
-                crate::setup::key_constraint_pairs(&dataset_constraints);
-            est.set_jgmp_constraints(&dataset_pks, &dataset_fks);
             est.set_check_experience(false);
             est.set_fallback_unseen(false);
             est.clear_cache();
@@ -1574,10 +1585,10 @@ mod tests {
     }
 
     #[test]
-    fn canonical_resolved_signature_normalizes_aliases_and_join_order() {
+    fn canonical_resolved_signature_normalizes_join_order_without_alias_rewriting() {
         let (sig1, key1) = canonical_resolved_signature(
-            &["t".into(), "ci".into()],
-            &["t.id = ci.movie_id".into()],
+            &["title".into(), "cast_info".into()],
+            &["title.id = cast_info.movie_id".into()],
             &[],
         );
         let (sig2, key2) = canonical_resolved_signature(
@@ -1905,5 +1916,32 @@ mod tests {
             lce_global_state().estimator().is_none(),
             "global estimator must be cleared on fold failure"
         );
+    }
+
+    #[test]
+    fn score_query_recorder_scores_estimates_even_on_execution_failure() {
+        let mut refs = ReferenceSubplans::default();
+        refs.insert_from_telemetry(
+            "oom_q",
+            &RawQueryTelemetry {
+                subtrees: vec![SubtreeTelemetry {
+                    tables: vec!["orders".into()],
+                    joins: vec![],
+                    predicates: vec![],
+                    actual_rows: 100.0,
+                }],
+                plan_has_limit: false,
+            },
+        );
+        let (sig, _) = canonical_resolved_signature(&["orders".into()], &[], &[]);
+        let rec: EstimateRecorder = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        rec.lock().unwrap().insert(sig.clone(), 400.0);
+
+        let mut summary = StrategySummary::default();
+        score_query_recorder(Some(&refs), Some(rec), "oom_q", &mut summary);
+        assert_eq!(summary.covered_subplans, 1);
+        assert_eq!(summary.q_errors.len(), 1);
+        assert!((summary.q_errors[0] - 4.0).abs() < 1e-6);
+        assert!((summary.q_errors_by_key[&("oom_q".into(), sig)] - 4.0).abs() < 1e-6);
     }
 }

@@ -167,28 +167,32 @@ impl PredicateValue {
 // Feature output
 // ---------------------------------------------------------------------------
 
+/// Strips trailing instance digits only from the table alias before `.` on a column reference,
+/// preserving digits in column names (e.g. `t_2.k1` -> `t.k1`, `t1.k2` -> `t.k2`, `t.k1` -> `t.k1`).
+pub fn strip_col_instance_digits(col: &str) -> String {
+    let col = col.trim();
+    if let Some((alias, col_name)) = col.split_once('.') {
+        let norm_alias = if let Some((prefix, suffix)) = alias.rsplit_once('_')
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            prefix
+        } else {
+            let trimmed = alias.trim_end_matches(|c: char| c.is_ascii_digit());
+            if trimmed.is_empty() { alias } else { trimmed }
+        };
+        format!("{norm_alias}.{col_name}")
+    } else {
+        col.to_string()
+    }
+}
+
 /// Strips trailing instance digits only from the table alias before `.` on each side of a
 /// join equality, preserving digits in column names (e.g. `t_2.k1 = u_3.k2` -> `t.k1=u.k2`).
 pub fn strip_join_instance_digits(join: &str) -> String {
     join.split('=')
-        .map(|side| {
-            let side = side.trim();
-            if let Some((alias, col)) = side.split_once('.') {
-                let norm_alias = if let Some((prefix, suffix)) = alias.rsplit_once('_')
-                    && !prefix.is_empty()
-                    && !suffix.is_empty()
-                    && suffix.bytes().all(|b| b.is_ascii_digit())
-                {
-                    prefix
-                } else {
-                    let trimmed = alias.trim_end_matches(|c: char| c.is_ascii_digit());
-                    if trimmed.is_empty() { alias } else { trimmed }
-                };
-                format!("{norm_alias}.{col}")
-            } else {
-                side.to_string()
-            }
-        })
+        .map(strip_col_instance_digits)
         .collect::<Vec<_>>()
         .join("=")
 }
@@ -674,7 +678,7 @@ impl Featurizer {
     /// Call this before `init_feature_mapping`.
     pub fn observe_column_value(&mut self, col_raw: &str, val_str: &str) {
         let col = if !self.cfg.feat_separate_alias && !self.cfg.db_name.contains("synth") {
-            strip_digits(col_raw)
+            strip_col_instance_digits(col_raw)
         } else {
             col_raw.to_string()
         };
@@ -719,7 +723,7 @@ impl Featurizer {
     /// to the canonical key present in `self.column_stats`, if available.
     pub fn resolve_pred_col(&self, raw_col: &str) -> String {
         let col = if !self.cfg.feat_separate_alias && !self.cfg.db_name.contains("synth") {
-            strip_digits(raw_col)
+            strip_col_instance_digits(raw_col)
         } else {
             raw_col.to_string()
         };
@@ -1855,5 +1859,22 @@ mod tests {
         );
         assert_eq!(strip_join_instance_digits("t_2.k1 = u_3.k1"), "t.k1=u.k1");
         assert_eq!(strip_join_instance_digits("t1.k1 = u2.k2"), "t.k1=u.k2");
+    }
+
+    #[test]
+    fn test_strip_col_instance_digits_preserves_column_digits() {
+        assert_eq!(strip_col_instance_digits("t.k"), "t.k");
+        assert_eq!(strip_col_instance_digits("t.k1"), "t.k1");
+        assert_eq!(strip_col_instance_digits("t.k2"), "t.k2");
+        assert_ne!(
+            strip_col_instance_digits("t.k"),
+            strip_col_instance_digits("t.k1")
+        );
+        assert_ne!(
+            strip_col_instance_digits("t.k1"),
+            strip_col_instance_digits("t.k2")
+        );
+        assert_eq!(strip_col_instance_digits("t_2.k1"), "t.k1");
+        assert_eq!(strip_col_instance_digits("t1.k2"), "t.k2");
     }
 }

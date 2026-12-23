@@ -16,7 +16,6 @@ use datafusion::prelude::SessionContext;
 use optd_core::{Catalog, MemoryCatalog, TableRef, TableStatistics};
 
 use crate::statistics::{collect_full_scan_statistics, collect_table_statistics_for_table_ref};
-#[cfg(test)]
 use optd_core::TableConstraints;
 
 type RuntimeStatisticsResult<T> = Result<T, String>;
@@ -38,7 +37,6 @@ pub(crate) struct ReferencedScan {
 pub(crate) struct RuntimeStatisticsCatalogBuilder {
     session: SessionContext,
     cache: tokio::sync::Mutex<HashMap<StatsCacheKey, TableStatistics>>,
-    #[cfg(test)]
     constraints: HashMap<TableRef, TableConstraints>,
     full_scan_sketches: bool,
 }
@@ -48,7 +46,6 @@ impl RuntimeStatisticsCatalogBuilder {
         Self {
             session,
             cache: tokio::sync::Mutex::new(HashMap::new()),
-            #[cfg(test)]
             constraints: HashMap::new(),
             full_scan_sketches: false,
         }
@@ -57,7 +54,7 @@ impl RuntimeStatisticsCatalogBuilder {
     /// Adds provider-asserted constraints for an explicit catalog fixture.
     ///
     /// These assertions are never derived from runtime statistics, sampled values, or NDV.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_table_constraints(
         mut self,
         table: TableRef,
@@ -65,6 +62,20 @@ impl RuntimeStatisticsCatalogBuilder {
     ) -> Self {
         self.constraints.insert(table, constraints);
         self
+    }
+
+    /// Replaces or extends the map of provider-asserted table constraints.
+    pub(crate) fn with_constraints_map(
+        mut self,
+        constraints: HashMap<TableRef, TableConstraints>,
+    ) -> Self {
+        self.constraints.extend(constraints);
+        self
+    }
+
+    /// Returns a clone of the currently configured table constraints map.
+    pub(crate) fn constraints(&self) -> &HashMap<TableRef, TableConstraints> {
+        &self.constraints
     }
 
     /// Enables unbounded full-table sketch collection for an explicit regression or test run.
@@ -101,7 +112,6 @@ impl RuntimeStatisticsCatalogBuilder {
                     .await?
             };
 
-            #[cfg(test)]
             let statistics = {
                 let mut statistics = statistics;
                 statistics.constraints = self
@@ -726,5 +736,95 @@ mod tests {
             assert!(catalog.table_by_ref(&TableRef::bare(name)).is_ok());
         }
         assert_eq!(builder.cache_len().await, 3);
+    }
+
+    #[cfg(feature = "lce")]
+    #[tokio::test]
+    async fn runtime_statistics_exposes_constraints_to_extract_catalog_key_constraints() {
+        let session = SessionContext::new();
+        let users_schema = Arc::new(Schema::new(vec![Field::new(
+            "user_pk",
+            DataType::Int64,
+            false,
+        )]));
+        let orders_schema = Arc::new(Schema::new(vec![Field::new(
+            "buyer_id",
+            DataType::Int64,
+            false,
+        )]));
+        let users_batch = RecordBatch::try_new(
+            users_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        let orders_batch = RecordBatch::try_new(
+            orders_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .unwrap();
+        session
+            .register_table(
+                "users",
+                Arc::new(MemTable::try_new(users_schema, vec![vec![users_batch]]).unwrap()),
+            )
+            .unwrap();
+        session
+            .register_table(
+                "orders",
+                Arc::new(MemTable::try_new(orders_schema, vec![vec![orders_batch]]).unwrap()),
+            )
+            .unwrap();
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            TableRef::bare("users"),
+            TableConstraints {
+                unique_keys: BoundedVec::try_new(vec![
+                    UniqueKey::try_new(vec!["user_pk".to_string()]).unwrap(),
+                ])
+                .unwrap(),
+                foreign_keys: BoundedVec::default(),
+            },
+        );
+        map.insert(
+            TableRef::bare("orders"),
+            TableConstraints {
+                unique_keys: BoundedVec::default(),
+                foreign_keys: BoundedVec::try_new(vec![
+                    ForeignKey::try_new(
+                        vec!["buyer_id".to_string()],
+                        TableRef::bare("users"),
+                        vec!["user_pk".to_string()],
+                    )
+                    .unwrap(),
+                ])
+                .unwrap(),
+            },
+        );
+
+        let builder =
+            RuntimeStatisticsCatalogBuilder::new(session.clone()).with_constraints_map(map);
+        let plan = session
+            .state()
+            .create_logical_plan(
+                "SELECT u.user_pk FROM users u JOIN orders o ON u.user_pk = o.buyer_id",
+            )
+            .await
+            .unwrap();
+        let catalog = builder.build_for_plan(&plan).await.unwrap();
+        let (pks, fks) = optd_core::lce::extract_catalog_key_constraints(
+            catalog.as_ref(),
+            &["users".to_string(), "orders".to_string()],
+        );
+        assert_eq!(pks, vec![("users".to_string(), "user_pk".to_string())]);
+        assert_eq!(
+            fks,
+            vec![(
+                "orders".to_string(),
+                "buyer_id".to_string(),
+                "users".to_string(),
+                "user_pk".to_string(),
+            )]
+        );
     }
 }

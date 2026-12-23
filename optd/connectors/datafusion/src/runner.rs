@@ -242,6 +242,29 @@ impl OptdRunner {
         }
     }
 
+    /// Creates a runner configured with explicit provider-asserted table constraints.
+    pub fn with_table_constraints(
+        mut self,
+        constraints: std::collections::HashMap<optd_core::TableRef, optd_core::TableConstraints>,
+    ) -> Self {
+        if let StatisticsSource::Runtime(runtime_stats) = self.statistics_source {
+            self.statistics_source =
+                StatisticsSource::Runtime(runtime_stats.with_constraints_map(constraints));
+        }
+        self
+    }
+
+    /// Extracts single-column `(primary_keys, foreign_keys)` configured on this runner's
+    /// runtime statistics builder, if any.
+    pub fn configured_key_constraints(
+        &self,
+    ) -> Option<&std::collections::HashMap<optd_core::TableRef, optd_core::TableConstraints>> {
+        match &self.statistics_source {
+            StatisticsSource::Runtime(runtime_stats) => Some(runtime_stats.constraints()),
+            StatisticsSource::Persistent { .. } => None,
+        }
+    }
+
     /// Installs or clears the subplan estimate recorder attached to every optimization pass.
     #[cfg(feature = "lce")]
     pub fn set_estimate_recorder(&self, recorder: Option<optd_core::lce::EstimateRecorder>) {

@@ -118,7 +118,10 @@ enum LceOnlineModel {
 
 #[cfg(feature = "lce")]
 struct InteractiveOnlineLce {
-    trainer: optd_datafusion::telemetry::OnlineLceTrainer,
+    kind: optd_datafusion::telemetry::LceModelKind,
+    retrain_interval: usize,
+    trainer: Option<optd_datafusion::telemetry::OnlineLceTrainer>,
+    known_tables: Vec<String>,
     epochs: usize,
     lr: f64,
     batch_size: usize,
@@ -128,14 +131,105 @@ struct InteractiveOnlineLce {
 
 #[cfg(feature = "lce")]
 impl InteractiveOnlineLce {
-    fn ingest(
+    fn new(
+        kind: optd_datafusion::telemetry::LceModelKind,
+        retrain_interval: usize,
+        epochs: usize,
+        save_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            kind,
+            retrain_interval: retrain_interval.max(1),
+            trainer: None,
+            known_tables: Vec::new(),
+            epochs: epochs.max(1),
+            lr: 0.0005,
+            batch_size: 32,
+            save_path,
+            query_counter: 0,
+        }
+    }
+
+    async fn ensure_initialized(
         &mut self,
+        session: &SessionContext,
+        runner: &OptdRunner,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tables: Vec<String> = Vec::new();
+        for cat_name in session.catalog_names() {
+            let Some(catalog) = session.catalog(&cat_name) else {
+                continue;
+            };
+            for schema_name in catalog.schema_names() {
+                if schema_name.eq_ignore_ascii_case("information_schema") {
+                    continue;
+                }
+                if let Some(schema) = catalog.schema(&schema_name) {
+                    tables.extend(schema.table_names());
+                }
+            }
+        }
+        tables.sort();
+        tables.dedup();
+        if tables.is_empty() || (self.trainer.is_some() && tables == self.known_tables) {
+            return Ok(());
+        }
+
+        let meta = optd_datafusion::telemetry::populate_sample_context_from_session(
+            session, &tables, 1000,
+        )
+        .await
+        .map_err(|e| format!("failed to sample tables for --lce-online: {e}"))?;
+        let resolver = optd_datafusion::telemetry::TableNameResolver::from_session(session).await;
+        let mut trainer = optd_datafusion::telemetry::OnlineLceTrainer::new(
+            self.kind,
+            tables.clone(),
+            meta.sample_context,
+            meta.column_stats,
+            100_000,
+            self.retrain_interval,
+        )
+        .with_table_row_counts(meta.table_row_counts)
+        .with_table_name_resolver(resolver);
+        if let Some(constraints) = runner.configured_key_constraints()
+            && !constraints.is_empty()
+        {
+            let (pks, fks) = optd_datafusion::setup::key_constraint_pairs(constraints);
+            trainer = trainer.with_constraints(pks, fks);
+        }
+        if let Some(prev) = self.trainer.take() {
+            trainer.raw_reservoir = prev.raw_reservoir;
+            trainer.estimator = prev.estimator;
+        }
+        eprintln!(
+            "[lce-online] initialized ({:?}) on {} table(s), retrain every {} queries, epochs={}",
+            self.kind,
+            tables.len(),
+            self.retrain_interval,
+            self.epochs
+        );
+        self.known_tables = tables;
+        self.trainer = Some(trainer);
+        Ok(())
+    }
+
+    async fn ingest(
+        &mut self,
+        session: &SessionContext,
+        runner: &OptdRunner,
         plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>,
         row_count: usize,
     ) {
+        if let Err(err) = self.ensure_initialized(session, runner).await {
+            eprintln!("[lce-online] initialization failed: {err}");
+            return;
+        }
+        let Some(trainer) = self.trainer.as_mut() else {
+            return;
+        };
         self.query_counter += 1;
         let qname = format!("cli_q{}", self.query_counter);
-        match self.trainer.ingest_plan_and_maybe_retrain(
+        match trainer.ingest_plan_and_maybe_retrain(
             plan,
             &qname,
             row_count,
@@ -161,14 +255,18 @@ impl InteractiveOnlineLce {
 
     fn save_if_configured(&self) {
         if let Some(ref path) = self.save_path
-            && self.trainer.estimator.is_some()
+            && let Some(ref trainer) = self.trainer
+            && trainer.estimator.is_some()
         {
             self.save_to(path);
         }
     }
 
     fn save_to(&self, path: &PathBuf) {
-        match self.trainer.save_estimator(path) {
+        let Some(ref trainer) = self.trainer else {
+            return;
+        };
+        match trainer.save_estimator(path) {
             Ok(()) => eprintln!("[lce-online] saved checkpoint to {}", path.display()),
             Err(err) => eprintln!(
                 "[lce-online] failed to save checkpoint to {}: {err}",
@@ -246,6 +344,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     drop(import_guard);
 
+    let runner = match catalog_db.as_ref() {
+        Some(db) => {
+            OptdRunner::new_with_persistent_catalog(session.clone(), "datafusion", db.clone())
+        }
+        None => {
+            #[cfg(feature = "lce")]
+            {
+                let mut r = OptdRunner::new(session.clone());
+                if args.job {
+                    r = r.with_table_constraints(optd_datafusion::setup::job_key_constraints());
+                } else if args.tpch {
+                    r = r.with_table_constraints(optd_datafusion::setup::tpch_key_constraints());
+                }
+                r
+            }
+            #[cfg(not(feature = "lce"))]
+            {
+                OptdRunner::new(session.clone())
+            }
+        }
+    };
     #[cfg(feature = "lce")]
     let mut online_lce = {
         if let Some(ref model_path) = args.lce_model {
@@ -258,79 +377,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
 
         if args.lce_online {
-            let mut tables: Vec<String> = session
-                .catalog("datafusion")
-                .and_then(|cat| cat.schema("public"))
-                .map(|schema| schema.table_names())
-                .unwrap_or_default();
-            tables.sort();
-            if tables.is_empty() {
-                eprintln!("[lce-online] no registered tables in datafusion.public; skipping");
-                None
-            } else {
-                let kind = match args.lce_online_model {
-                    LceOnlineModel::Mscn => optd_datafusion::telemetry::LceModelKind::MscnSampleBm,
-                    LceOnlineModel::Jgmp => optd_datafusion::telemetry::LceModelKind::Jgmp,
-                };
-                let meta = optd_datafusion::telemetry::populate_sample_context_from_session(
-                    &session, &tables, 1000,
-                )
-                .await
-                .map_err(|e| format!("failed to sample tables for --lce-online: {e}"))?;
-                let resolver =
-                    optd_datafusion::telemetry::TableNameResolver::from_session(&session).await;
-                let mut trainer = optd_datafusion::telemetry::OnlineLceTrainer::new(
-                    kind,
-                    tables.clone(),
-                    meta.sample_context,
-                    meta.column_stats,
-                    100_000,
-                    args.lce_retrain_interval.max(1),
-                )
-                .with_table_row_counts(meta.table_row_counts)
-                .with_table_name_resolver(resolver);
-                // TODO: DataFusion Parquet registration does not carry PK/FK metadata.
-                // Once `optd`'s catalog schema/DDL populates PK/FK constraints automatically,
-                // replace these demo-dataset helpers with `OnlineLceTrainer::with_catalog_constraints`.
-                if args.job {
-                    let (pks, fks) = optd_datafusion::setup::key_constraint_pairs(
-                        &optd_datafusion::setup::job_key_constraints(),
-                    );
-                    trainer = trainer.with_constraints(pks, fks);
-                } else if args.tpch {
-                    let (pks, fks) = optd_datafusion::setup::key_constraint_pairs(
-                        &optd_datafusion::setup::tpch_key_constraints(),
-                    );
-                    trainer = trainer.with_constraints(pks, fks);
-                }
-                let epochs = args.lce_epochs.max(1);
-                eprintln!(
-                    "[lce-online] enabled ({:?}) on {} table(s), retrain every {} queries, epochs={}",
-                    kind,
-                    tables.len(),
-                    args.lce_retrain_interval.max(1),
-                    epochs
-                );
-                Some(InteractiveOnlineLce {
-                    trainer,
-                    epochs,
-                    lr: 0.0005,
-                    batch_size: 32,
-                    save_path: args.lce_save_model.clone(),
-                    query_counter: 0,
-                })
-            }
+            let kind = match args.lce_online_model {
+                LceOnlineModel::Mscn => optd_datafusion::telemetry::LceModelKind::MscnSampleBm,
+                LceOnlineModel::Jgmp => optd_datafusion::telemetry::LceModelKind::Jgmp,
+            };
+            let mut online = InteractiveOnlineLce::new(
+                kind,
+                args.lce_retrain_interval,
+                args.lce_epochs,
+                args.lce_save_model.clone(),
+            );
+            online.ensure_initialized(&session, &runner).await?;
+            Some(online)
         } else {
             None
         }
     };
     #[cfg(not(feature = "lce"))]
     let mut online_lce: Option<InteractiveOnlineLce> = None;
-
-    let runner = match catalog_db.as_ref() {
-        Some(db) => OptdRunner::new_with_persistent_catalog(session, "datafusion", db.clone()),
-        None => OptdRunner::new(session),
-    };
     let runner = if args.query_history {
         runner.with_query_history(QueryHistoryOptions {
             capture: if args.capture_query_input {
@@ -345,7 +409,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
 
     if args.commands.is_empty() && args.files.is_empty() {
-        repl(&runner, &mut online_lce).await?;
+        repl(&session, &runner, &mut online_lce).await?;
     }
 
     for sql in args.commands {
@@ -354,7 +418,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.direct_physical_plan {
             print_direct_physical_plan(&runner, &sql).await?;
         } else {
-            execute_script(&runner, &sql, &mut online_lce).await?;
+            execute_script(&session, &runner, &sql, &mut online_lce).await?;
         }
     }
 
@@ -365,7 +429,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else if args.direct_physical_plan {
             print_direct_physical_plan(&runner, &sql).await?;
         } else {
-            execute_script(&runner, &sql, &mut online_lce).await?;
+            execute_script(&session, &runner, &sql, &mut online_lce).await?;
         }
     }
 
@@ -382,6 +446,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 
 async fn repl(
+    session: &SessionContext,
     runner: &OptdRunner,
     online_lce: &mut Option<InteractiveOnlineLce>,
 ) -> Result<(), Box<dyn Error>> {
@@ -416,7 +481,9 @@ async fn repl(
 
                 let (statements, trailing) = split_complete_statements(&buffer);
                 for statement in statements {
-                    if let Err(err) = execute_statement(runner, &statement, online_lce).await {
+                    if let Err(err) =
+                        execute_statement(session, runner, &statement, online_lce).await
+                    {
                         eprintln!("{err}");
                     }
                 }
@@ -435,12 +502,13 @@ async fn repl(
 }
 
 async fn execute_script(
+    session: &SessionContext,
     runner: &OptdRunner,
     sql: &str,
     online_lce: &mut Option<InteractiveOnlineLce>,
 ) -> Result<(), Box<dyn Error>> {
     for statement in split_statements(sql) {
-        execute_statement(runner, &statement, online_lce).await?;
+        execute_statement(session, runner, &statement, online_lce).await?;
     }
     Ok(())
 }
@@ -463,6 +531,7 @@ async fn print_logical_physical_plan(runner: &OptdRunner, sql: &str) -> Result<(
 }
 
 async fn execute_statement(
+    session: &SessionContext,
     runner: &OptdRunner,
     statement: &str,
     online_lce: &mut Option<InteractiveOnlineLce>,
@@ -488,10 +557,10 @@ async fn execute_statement(
                 && let Some(plan) = runner.last_physical_plan()
             {
                 let row_count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                online.ingest(&plan, row_count);
+                online.ingest(session, runner, &plan, row_count).await;
             }
             #[cfg(not(feature = "lce"))]
-            let _ = online_lce;
+            let _ = (session, online_lce);
             let batches = if batches.is_empty() {
                 vec![RecordBatch::new_empty(schema)]
             } else {
@@ -711,5 +780,37 @@ mod tests {
             !optd_datafusion::telemetry::has_dynamic_filters_enabled(&cfg),
             "dynamic filters must be disabled when --lce-online is set"
         );
+    }
+
+    #[cfg(feature = "lce")]
+    #[tokio::test]
+    async fn lce_online_initializes_lazily_after_create_table() {
+        use super::{Args, InteractiveOnlineLce, build_session_config};
+        use clap::Parser;
+        use datafusion::prelude::SessionContext;
+        use optd_datafusion::runner::OptdRunner;
+        use optd_datafusion::telemetry::LceModelKind;
+
+        let args = Args::parse_from(["optd-cli", "--lce-online"]);
+        let cfg = build_session_config(&args).unwrap();
+        let session = SessionContext::new_with_config(cfg);
+        let runner = OptdRunner::new(session.clone());
+        let mut online = InteractiveOnlineLce::new(LceModelKind::MscnSampleBm, 1, 1, None);
+
+        // No tables yet -> stays uninitialized without failing.
+        online.ensure_initialized(&session, &runner).await.unwrap();
+        assert!(online.trainer.is_none());
+
+        // Create a table interactively -> next initialization picks it up.
+        session
+            .sql("CREATE TABLE items (id INT, val INT) AS VALUES (1, 10), (2, 20)")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        online.ensure_initialized(&session, &runner).await.unwrap();
+        assert!(online.trainer.is_some());
+        assert!(online.known_tables.contains(&"items".to_string()));
     }
 }

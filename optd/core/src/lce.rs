@@ -222,34 +222,139 @@ fn v1_light_cache() -> &'static RwLock<std::collections::HashMap<String, f64>> {
     V1_LIGHT_CACHE.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
 }
 
-fn resolve_qualified_col(col: &str) -> String {
-    if let Some((tbl, name)) = col.split_once('.') {
-        format!("{}.{}", lce::resolve_table_alias(tbl), name)
-    } else {
-        col.to_string()
-    }
-}
-
-/// Build `(full_signature, table_set_key)` after normalizing table aliases and join order.
+/// Build `(full_signature, table_set_key)` while preserving distinct table names and
+/// self-join instances (`<table>`, `<table>_2`, ...) without applying benchmark alias
+/// rewrites.
+///
+/// When a subplan contains consecutive self-join instances (`base`, `base_2`, ...), those
+/// instances are deterministically ordered by their local predicate and incident join-column
+/// fingerprint so symmetric self-join permutations yield identical signatures while distinct
+/// self-join subplans never collide.
 pub fn canonical_resolved_signature(
     tables: &[String],
     joins: &[String],
     predicates: &[Predicate],
 ) -> (String, String) {
-    let mut resolved_tables: Vec<String> = tables
-        .iter()
-        .map(|t| lce::resolve_table_alias(t).to_string())
-        .collect();
+    let table_set: std::collections::HashSet<&str> = tables.iter().map(String::as_str).collect();
+
+    // Detect consecutive self-join instance groups (`base`, `base_2`, `base_3`, ...).
+    // Requires both unsuffixed `base` and `base_2` so unrelated names like `sales_2024`
+    // and `sales_2025` are never collapsed together.
+    let mut self_join_groups: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for t in &table_set {
+        if t.contains('_')
+            && let Some((base, suffix)) = t.rsplit_once('_')
+            && !base.is_empty()
+            && suffix == "2"
+            && table_set.contains(base)
+        {
+            let mut members = vec![base.to_string(), (*t).to_string()];
+            let mut k = 3usize;
+            loop {
+                let next = format!("{base}_{k}");
+                if table_set.contains(next.as_str()) {
+                    members.push(next);
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            self_join_groups.insert(base.to_string(), members);
+        }
+    }
+
+    let mut rename_map: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    if !self_join_groups.is_empty() {
+        // Precompute local fingerprints (local predicates + incident join columns) per instance.
+        let mut local_preds: std::collections::HashMap<&str, Vec<String>> =
+            std::collections::HashMap::new();
+        for p in predicates {
+            if let Some((tbl, col)) = p.column.split_once('.') {
+                let mut vals = p.value.flatten();
+                vals.sort();
+                local_preds.entry(tbl).or_default().push(format!(
+                    "{}:{}:{}",
+                    col.to_lowercase(),
+                    p.operator.to_lowercase(),
+                    vals.join(",")
+                ));
+            }
+        }
+        let mut incident_cols: std::collections::HashMap<&str, Vec<String>> =
+            std::collections::HashMap::new();
+        for j in joins {
+            if let Some((l, r)) = j.split_once('=') {
+                for side in [l.trim(), r.trim()] {
+                    if let Some((tbl, col)) = side.split_once('.') {
+                        incident_cols
+                            .entry(tbl)
+                            .or_default()
+                            .push(col.to_lowercase());
+                    }
+                }
+            }
+        }
+
+        struct InstanceFingerprint<'a> {
+            preds: Vec<String>,
+            cols: Vec<String>,
+            name: &'a str,
+        }
+
+        for (base, members) in &self_join_groups {
+            let mut scored: Vec<InstanceFingerprint<'_>> = members
+                .iter()
+                .map(|m| {
+                    let mut preds = local_preds.get(m.as_str()).cloned().unwrap_or_default();
+                    preds.sort();
+                    let mut cols = incident_cols.get(m.as_str()).cloned().unwrap_or_default();
+                    cols.sort();
+                    InstanceFingerprint {
+                        preds,
+                        cols,
+                        name: m.as_str(),
+                    }
+                })
+                .collect();
+            scored.sort_by(|a, b| {
+                a.preds
+                    .cmp(&b.preds)
+                    .then_with(|| a.cols.cmp(&b.cols))
+                    .then_with(|| a.name.cmp(b.name))
+            });
+            for (rank, entry) in scored.into_iter().enumerate() {
+                let new_name = if rank == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}_{}", rank + 1)
+                };
+                rename_map.insert(entry.name.to_string(), new_name);
+            }
+        }
+    }
+
+    let remap_table =
+        |t: &str| -> String { rename_map.get(t).cloned().unwrap_or_else(|| t.to_string()) };
+    let remap_col = |col: &str| -> String {
+        if let Some((tbl, name)) = col.split_once('.') {
+            format!("{}.{name}", remap_table(tbl))
+        } else {
+            col.to_string()
+        }
+    };
+
+    let mut resolved_tables: Vec<String> = tables.iter().map(|t| remap_table(t)).collect();
     resolved_tables.sort();
-    resolved_tables.dedup();
     let table_key = resolved_tables.join(",");
 
     let mut resolved_joins: Vec<String> = joins
         .iter()
         .map(|j| {
             if let Some((l, r)) = j.split_once('=') {
-                let l_res = resolve_qualified_col(l.trim());
-                let r_res = resolve_qualified_col(r.trim());
+                let l_res = remap_col(l.trim());
+                let r_res = remap_col(r.trim());
                 lce::estimator::canonical_join(&format!("{l_res} = {r_res}"))
             } else {
                 j.trim().to_string()
@@ -262,7 +367,7 @@ pub fn canonical_resolved_signature(
     let resolved_preds: Vec<Predicate> = predicates
         .iter()
         .map(|p| Predicate {
-            column: resolve_qualified_col(&p.column),
+            column: remap_col(&p.column),
             operator: p.operator.clone(),
             value: p.value.clone(),
         })
@@ -2408,5 +2513,67 @@ mod tests {
         );
         // Limit above scan respects LCE's row count capped by fetch.
         assert!((lim_lce.rows.value - scan_lce.rows.value.min(1_000.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_canonical_resolved_signature_preserves_self_joins_and_table_names() {
+        // 1. Self-join instances must NOT collapse into a single table.
+        let (self_sig, self_key) = canonical_resolved_signature(
+            &["movie_companies".into(), "movie_companies_2".into()],
+            &["movie_companies.movie_id = movie_companies_2.movie_id".into()],
+            &[Predicate {
+                column: "movie_companies_2.company_type_id".into(),
+                operator: "=".into(),
+                value: PredicateValue::Int(2),
+            }],
+        );
+        let (single_sig, single_key) = canonical_resolved_signature(
+            &["movie_companies".into()],
+            &[],
+            &[Predicate {
+                column: "movie_companies.company_type_id".into(),
+                operator: "=".into(),
+                value: PredicateValue::Int(2),
+            }],
+        );
+        assert_eq!(self_key, "movie_companies,movie_companies_2");
+        assert_eq!(single_key, "movie_companies");
+        assert_ne!(self_sig, single_sig);
+
+        // 2. Symmetric self-join instance numbering produces identical signatures.
+        let (perm_sig, _) = canonical_resolved_signature(
+            &["movie_companies_2".into(), "movie_companies".into()],
+            &["movie_companies_2.movie_id = movie_companies.movie_id".into()],
+            &[Predicate {
+                column: "movie_companies.company_type_id".into(),
+                operator: "=".into(),
+                value: PredicateValue::Int(2),
+            }],
+        );
+        assert_eq!(self_sig, perm_sig);
+
+        // 3. Non-benchmark tables ending in digits or matching JOB/TPC-H shorthands stay distinct.
+        let (s24, k24) = canonical_resolved_signature(&["sales_2024".into()], &[], &[]);
+        let (s25, k25) = canonical_resolved_signature(&["sales_2025".into()], &[], &[]);
+        assert_eq!(k24, "sales_2024");
+        assert_eq!(k25, "sales_2025");
+        assert_ne!(s24, s25);
+
+        let (sc, kc) = canonical_resolved_signature(&["c".into()], &[], &[]);
+        let (scust, kcust) = canonical_resolved_signature(&["customer".into()], &[], &[]);
+        assert_eq!(kc, "c");
+        assert_eq!(kcust, "customer");
+        assert_ne!(sc, scust);
+
+        // 4. v1_light cache must not alias `sales_2024` and `sales_2025` or `c` and `customer`.
+        let rt = LceRuntime::with_v1_light_mode(true);
+        rt.v1_light_insert(s24.clone(), 100.0);
+        rt.v1_light_insert(s25.clone(), 200.0);
+        assert_eq!(rt.v1_light_get(&s24), Some(100.0));
+        assert_eq!(rt.v1_light_get(&s25), Some(200.0));
+        rt.v1_light_insert(sc.clone(), 50.0);
+        rt.v1_light_insert(scust.clone(), 500.0);
+        assert_eq!(rt.v1_light_get(&sc), Some(50.0));
+        assert_eq!(rt.v1_light_get(&scust), Some(500.0));
     }
 }
