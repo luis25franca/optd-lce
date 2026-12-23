@@ -90,7 +90,8 @@ pub struct EstimatorConfig {
     pub foreign_keys: Vec<(String, String, String, String)>,
 }
 
-pub(super) fn default_loss_type() -> LossType {
+/// Reads `OPTD_LOSS_TYPE` (`flow` / `flowloss` / `flow_loss`, defaulting to `Mse`).
+pub fn default_loss_type() -> LossType {
     std::env::var("OPTD_LOSS_TYPE")
         .map(|v| {
             if v.eq_ignore_ascii_case("flow")
@@ -105,14 +106,29 @@ pub(super) fn default_loss_type() -> LossType {
         .unwrap_or(LossType::Mse)
 }
 
-pub(super) fn default_flow_weight() -> f64 {
+/// Reads `OPTD_FLOW_COST_MODEL` (`hashjoin` or `c`, defaulting to `HashJoin` for DataFusion).
+pub fn default_flow_cost_model() -> FlowCostModel {
+    std::env::var("OPTD_FLOW_COST_MODEL")
+        .map(|v| {
+            if v.eq_ignore_ascii_case("c") {
+                FlowCostModel::C
+            } else {
+                FlowCostModel::HashJoin
+            }
+        })
+        .unwrap_or(FlowCostModel::HashJoin)
+}
+
+/// Reads `OPTD_FLOW_WEIGHT` (defaulting to `1.0`).
+pub fn default_flow_weight() -> f64 {
     std::env::var("OPTD_FLOW_WEIGHT")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1.0)
 }
 
-pub(super) fn default_flow_mse_weight() -> f64 {
+/// Reads `OPTD_FLOW_MSE_WEIGHT` (defaulting to `0.0`).
+pub fn default_flow_mse_weight() -> f64 {
     std::env::var("OPTD_FLOW_MSE_WEIGHT")
         .ok()
         .and_then(|v| v.parse().ok())

@@ -40,10 +40,15 @@ use datafusion_datasource::file_scan_config::FileScanConfig;
 use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use futures::StreamExt;
-use lce::estimator::{CardinalityEstimator, EvalMetrics, default_device};
+use lce::estimator::{
+    CardinalityEstimator, EvalMetrics, LossType, default_device, default_flow_cost_model,
+    default_flow_mse_weight, default_flow_weight, default_loss_type,
+};
 use lce::featurizer::{
     ColumnStat, Featurizer, FeaturizerConfig, Predicate, PredicateValue, normalize_cmp_op,
 };
+use lce::flow_loss::{FlowCostModel, FlowGraph};
+use lce::qrep::SubplanKey;
 use lce::replay_buffer::{QueryExperience, ReservoirReplayBuffer};
 use lce::sample_evaluator::{SampleContext, TableSample};
 use lce::training::Sample;
@@ -551,6 +556,11 @@ pub struct OnlineLceTrainer {
     /// Explicit override for `estimator.fallback_unseen`. When `None`, the estimator's
     /// default (`true`, respecting `OPTD_FALLBACK_UNSEEN`) is preserved.
     pub fallback_unseen: Option<bool>,
+    pub loss_type: LossType,
+    pub flow_cost_model: FlowCostModel,
+    pub flow_weight: f64,
+    pub flow_mse_weight: f64,
+    pub flow_batch_size: usize,
     /// Bounded Algorithm R reservoir of raw query telemetry retained for periodic retraining.
     pub raw_reservoir: Vec<(String, RawQueryTelemetry)>,
     queries_ingested: usize,
@@ -585,6 +595,11 @@ impl OnlineLceTrainer {
             query_mask_p: 0.20,
             continue_from_weights: false,
             fallback_unseen: None,
+            loss_type: default_loss_type(),
+            flow_cost_model: default_flow_cost_model(),
+            flow_weight: default_flow_weight(),
+            flow_mse_weight: default_flow_mse_weight(),
+            flow_batch_size: 1,
             raw_reservoir: Vec::new(),
             queries_ingested: 0,
             online_queries_ingested: 0,
@@ -609,6 +624,21 @@ impl OnlineLceTrainer {
     /// Override `fallback_unseen` on estimators produced by this trainer.
     pub fn with_fallback_unseen(mut self, enable: Option<bool>) -> Self {
         self.fallback_unseen = enable;
+        self
+    }
+
+    /// Configure the training loss (`LossType::Mse` or `LossType::FlowLoss`) and FlowLoss weights.
+    pub fn with_loss_config(
+        mut self,
+        loss_type: LossType,
+        flow_cost_model: FlowCostModel,
+        flow_weight: f64,
+        flow_mse_weight: f64,
+    ) -> Self {
+        self.loss_type = loss_type;
+        self.flow_cost_model = flow_cost_model;
+        self.flow_weight = flow_weight.max(0.0);
+        self.flow_mse_weight = flow_mse_weight.max(0.0);
         self
     }
 
@@ -849,20 +879,54 @@ impl OnlineLceTrainer {
         batch_size: usize,
     ) -> Result<EvalMetrics, String> {
         estimator.set_sample_context(Arc::clone(&self.sample_context));
+        estimator.set_loss_config(
+            self.loss_type,
+            self.flow_cost_model,
+            true,
+            self.flow_batch_size,
+        );
+        estimator.set_flow_loss_weights(self.flow_weight, self.flow_mse_weight);
 
         let mut buf = ReservoirReplayBuffer::new(
             self.replay_buffer.capacity,
             self.replay_buffer.retrain_interval,
         );
         let target_featurizer = estimator.featurizer().clone();
-        for (idx, &(qname, raw)) in telemetry.iter().enumerate() {
-            let exp = build_query_experience_from_raw_telemetry(
-                raw,
-                qname,
-                &target_featurizer,
-                idx as u64,
-            );
-            buf.add_query(exp);
+        let flow_cm = (self.loss_type == LossType::FlowLoss).then_some(self.flow_cost_model);
+        if flow_cm.is_some() {
+            // Merge subtrees across repeated observations of the same query name so alternative
+            // join paths accumulated over time enrich each query's FlowGraph.
+            let mut merged_order: Vec<String> = Vec::new();
+            let mut merged_by_name: HashMap<String, RawQueryTelemetry> = HashMap::new();
+            for &(qname, raw) in telemetry {
+                let entry = merged_by_name.entry(qname.to_string()).or_insert_with(|| {
+                    merged_order.push(qname.to_string());
+                    RawQueryTelemetry::default()
+                });
+                merge_raw_query_telemetry(entry, raw);
+            }
+            for (idx, qname) in merged_order.iter().enumerate() {
+                let raw = &merged_by_name[qname];
+                let exp = build_query_experience_from_raw_telemetry_with_flow(
+                    raw,
+                    qname,
+                    &target_featurizer,
+                    idx as u64,
+                    flow_cm,
+                );
+                buf.add_query(exp);
+            }
+        } else {
+            for (idx, &(qname, raw)) in telemetry.iter().enumerate() {
+                let exp = build_query_experience_from_raw_telemetry_with_flow(
+                    raw,
+                    qname,
+                    &target_featurizer,
+                    idx as u64,
+                    None,
+                );
+                buf.add_query(exp);
+            }
         }
 
         let metrics = estimator
@@ -1040,12 +1104,50 @@ pub fn collect_raw_query_telemetry_with_resolver(
     }
 }
 
+fn merge_raw_query_telemetry(dst: &mut RawQueryTelemetry, src: &RawQueryTelemetry) {
+    let mut seen: HashMap<String, usize> = dst
+        .subtrees
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                lce::canonical_subplan_signature(&s.tables, &s.joins, &s.predicates),
+                i,
+            )
+        })
+        .collect();
+    for sub in &src.subtrees {
+        let sig = lce::canonical_subplan_signature(&sub.tables, &sub.joins, &sub.predicates);
+        if let Some(&idx) = seen.get(&sig) {
+            dst.subtrees[idx] = sub.clone();
+        } else {
+            seen.insert(sig, dst.subtrees.len());
+            dst.subtrees.push(sub.clone());
+        }
+    }
+    dst.plan_has_limit |= src.plan_has_limit;
+}
+
 /// Converts [`RawQueryTelemetry`] into an estimator-specific [`QueryExperience`] using `featurizer`.
 pub fn build_query_experience_from_raw_telemetry(
     raw: &RawQueryTelemetry,
     query_name: &str,
     featurizer: &Featurizer,
     timestamp: u64,
+) -> QueryExperience {
+    build_query_experience_from_raw_telemetry_with_flow(
+        raw, query_name, featurizer, timestamp, None,
+    )
+}
+
+/// Converts [`RawQueryTelemetry`] into a [`QueryExperience`], optionally building and attaching
+/// a [`FlowGraph`] (and node-aligned `flow_samples`) for `LossType::FlowLoss` training.
+pub fn build_query_experience_from_raw_telemetry_with_flow(
+    raw: &RawQueryTelemetry,
+    query_name: &str,
+    featurizer: &Featurizer,
+    timestamp: u64,
+    flow_cost_model: Option<FlowCostModel>,
 ) -> QueryExperience {
     let max_t = featurizer.max_tables;
     let t_dim = featurizer.table_features_len;
@@ -1055,6 +1157,8 @@ pub fn build_query_experience_from_raw_telemetry(
     let j_dim = featurizer.join_features_len;
 
     let mut samples: Vec<Sample> = Vec::with_capacity(raw.subtrees.len());
+    let mut subplan_keys: Vec<(SubplanKey, f64)> = Vec::with_capacity(raw.subtrees.len());
+    let mut sample_by_key: HashMap<SubplanKey, Sample> = HashMap::new();
     let mut all_tables = HashSet::new();
     let mut all_joins = HashSet::new();
 
@@ -1082,19 +1186,46 @@ pub fn build_query_experience_from_raw_telemetry(
                     sub.joins.clone(),
                     sub.predicates.clone(),
                 );
+        if flow_cost_model.is_some() && !sub.tables.is_empty() {
+            let key = SubplanKey::new(sub.tables.clone());
+            sample_by_key.insert(key.clone(), sample.clone());
+            subplan_keys.push((key, actual));
+        }
         samples.push(sample);
     }
 
-    QueryExperience::new(
+    let mut exp = QueryExperience::new(
         query_name.to_string(),
         Some(query_name.to_string()),
         samples,
         timestamp,
     )
     .with_tables_and_joins(
-        all_tables.into_iter().collect(),
-        all_joins.into_iter().collect(),
-    )
+        all_tables.iter().cloned().collect(),
+        all_joins.iter().cloned().collect(),
+    );
+
+    if let Some(cm) = flow_cost_model {
+        let joins_vec: Vec<String> = all_joins.into_iter().collect();
+        if let Some(fg) = FlowGraph::from_subplans(
+            &subplan_keys,
+            &joins_vec,
+            featurizer.min_val,
+            featurizer.max_val,
+            cm,
+        ) {
+            let flow_samples: Vec<Sample> = fg
+                .nodes
+                .iter()
+                .filter_map(|k| sample_by_key.get(k).cloned())
+                .collect();
+            if flow_samples.len() == fg.nodes.len() {
+                exp = exp.with_flow_data(fg, flow_samples);
+            }
+        }
+    }
+
+    exp
 }
 
 fn collect_subtree_telemetry_inner(
@@ -4031,5 +4162,131 @@ mod tests {
                 .unwrap();
             assert!(est.is_finite() && est >= 1.0, "{kind:?}: bad est {est}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_online_flow_loss_builds_flow_graph_and_trains_mscn_and_jgmp() {
+        let _guard = lce_test_lock().lock().await;
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::parquet::arrow::ArrowWriter;
+        use datafusion::prelude::SessionConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write_table = |name: &str, cols: Vec<Field>, arrs: Vec<Arc<dyn Array>>| {
+            let schema = Arc::new(Schema::new(cols));
+            let batch = RecordBatch::try_new(schema.clone(), arrs).unwrap();
+            let path = dir.path().join(format!("{name}.parquet"));
+            let mut w =
+                ArrowWriter::try_new(std::fs::File::create(path).unwrap(), schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        };
+
+        write_table(
+            "dim_a",
+            vec![Field::new("id", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4]))],
+        );
+        write_table(
+            "bridge",
+            vec![
+                Field::new("a_id", DataType::Int64, false),
+                Field::new("c_id", DataType::Int64, false),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 2, 3])),
+                Arc::new(Int64Array::from(vec![10, 10, 20, 30])),
+            ],
+        );
+        write_table(
+            "dim_c",
+            vec![Field::new("id", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![10, 20, 30]))],
+        );
+
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig::default()),
+        );
+        let session = SessionContext::new_with_config(cfg);
+        let tables = crate::setup::register_parquet_tables_from_dir(
+            &session,
+            &["dim_a", "bridge", "dim_c"],
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        let meta = populate_sample_context_from_session(&session, &tables, 100)
+            .await
+            .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+
+        optd_core::lce::lce_global_state().set_estimator(None);
+        optd_core::lce::set_use_lce(false);
+        let exec = runner
+            .plan_and_execute_sql(
+                "SELECT bridge.a_id FROM dim_a \
+                 JOIN bridge ON dim_a.id = bridge.a_id \
+                 JOIN dim_c ON bridge.c_id = dim_c.id",
+            )
+            .await
+            .unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+
+        for kind in [LceModelKind::MscnSampleBm, LceModelKind::Jgmp] {
+            let mut trainer = OnlineLceTrainer::new(
+                kind,
+                tables.clone(),
+                Arc::clone(&meta.sample_context),
+                meta.column_stats.clone(),
+                100,
+                10,
+            )
+            .with_table_row_counts(meta.table_row_counts.clone())
+            .with_loss_config(LossType::FlowLoss, FlowCostModel::HashJoin, 1.0, 0.1);
+            trainer.hidden_size = 16;
+            trainer.num_layers = 1;
+
+            let metrics = trainer
+                .train_on_telemetry(&[("q3", &raw)], 2, 0.001, 4)
+                .expect("FlowLoss online training should succeed");
+            assert!(metrics.q50.is_finite());
+
+            let exp = trainer
+                .replay_buffer
+                .queries
+                .first()
+                .expect("experience stored in replay buffer");
+            let fg = exp
+                .flow_graph
+                .as_ref()
+                .expect("FlowGraph should be attached for 3-table join");
+            assert_eq!(exp.flow_samples.len(), fg.nodes.len());
+
+            let est = trainer.estimator.as_ref().expect("estimator installed");
+            let pred = est
+                .estimate_one(&lce::estimator::SubplanQuery {
+                    query_name: None,
+                    tables: vec!["dim_a".into(), "bridge".into(), "dim_c".into()],
+                    predicates: vec![],
+                    joins: vec![
+                        "dim_a.id = bridge.a_id".into(),
+                        "bridge.c_id = dim_c.id".into(),
+                    ],
+                })
+                .unwrap();
+            assert!(pred.is_finite() && pred >= 1.0);
+        }
+
+        optd_core::lce::lce_global_state().set_estimator(None);
+        optd_core::lce::set_use_lce(false);
     }
 }

@@ -46,6 +46,177 @@ pub struct FlowGraph {
 }
 
 impl FlowGraph {
+    /// Build a schema-generic `FlowGraph` from observed `(SubplanKey, actual_rows)` subplans
+    /// and join predicates (e.g., accumulated from DataFusion execution telemetry).
+    ///
+    /// Returns `None` if fewer than 2 nodes are present, no multi-table subplan exists, no valid
+    /// join transitions exist, or the Laplacian matrix `G` is singular.
+    pub fn from_subplans(
+        subplans: &[(SubplanKey, f64)],
+        joins: &[String],
+        min_val: f64,
+        max_val: f64,
+        cost_model: FlowCostModel,
+    ) -> Option<Self> {
+        if subplans.len() < 2 {
+            return None;
+        }
+
+        // Deduplicate by sorted SubplanKey, keeping the latest positive cardinality observation.
+        let mut card_by_key: HashMap<SubplanKey, f32> = HashMap::with_capacity(subplans.len());
+        for (key, actual) in subplans {
+            if key.is_empty() {
+                continue;
+            }
+            let val = if actual.is_finite() {
+                (*actual as f32).max(1.0)
+            } else {
+                1.0
+            };
+            card_by_key.insert(key.clone(), val);
+        }
+
+        let mut nodes: Vec<SubplanKey> = card_by_key.keys().cloned().collect();
+        if nodes.len() < 2 {
+            return None;
+        }
+        nodes.sort();
+
+        let n = nodes.len();
+        let mut node_dict: HashMap<SubplanKey, usize> = HashMap::with_capacity(n);
+        let mut final_node = 0usize;
+        let mut max_len = 0usize;
+        let mut true_cards = vec![1.0f32; n];
+
+        for (i, node) in nodes.iter().enumerate() {
+            node_dict.insert(node.clone(), i);
+            true_cards[i] = card_by_key[node];
+            if node.len() > max_len {
+                max_len = node.len();
+                final_node = i;
+            }
+        }
+        if max_len < 2 {
+            return None;
+        }
+
+        // Pre-parse join endpoints into `(table_a, table_b, is_equijoin)`.
+        let parsed_joins: Vec<(String, String, bool)> = joins
+            .iter()
+            .filter_map(|j| {
+                let (op, is_eq) = if j.contains("!=") || j.contains("<>") {
+                    if j.contains("!=") {
+                        ("!=", false)
+                    } else {
+                        ("<>", false)
+                    }
+                } else if j.contains('=') {
+                    ("=", true)
+                } else {
+                    return None;
+                };
+                let (lhs, rhs) = j.split_once(op)?;
+                let t1 = lhs.trim().split('.').next()?.trim().to_string();
+                let t2 = rhs.trim().split('.').next()?.trim().to_string();
+                if t1.is_empty() || t2.is_empty() {
+                    None
+                } else {
+                    Some((t1, t2, is_eq))
+                }
+            })
+            .collect();
+
+        let mut edges_head: Vec<usize> = Vec::new();
+        let mut edges_tail: Vec<usize> = Vec::new();
+        let mut edges_cost_node1: Vec<usize> = Vec::new();
+        let mut edges_cost_node2: Vec<usize> = Vec::new();
+        let mut nilj: Vec<i32> = Vec::new();
+
+        // 1. Single-table base edges from virtual SOURCE.
+        for (i, node) in nodes.iter().enumerate() {
+            if node.len() == 1 {
+                edges_head.push(i);
+                edges_tail.push(SOURCE_NODE_CONST);
+                edges_cost_node1.push(SOURCE_NODE_CONST);
+                edges_cost_node2.push(SOURCE_NODE_CONST);
+                nilj.push(0);
+            }
+        }
+
+        // 2. Multi-table join edges: `tail -> head` when `|head| == |tail| + 1` and `tail ⊂ head`.
+        for (head_idx, head_key) in nodes.iter().enumerate() {
+            if head_key.len() < 2 {
+                continue;
+            }
+            let head_set: HashSet<&str> = head_key.aliases().iter().map(String::as_str).collect();
+            for (tail_idx, tail_key) in nodes.iter().enumerate() {
+                if head_key.len() != tail_key.len() + 1 {
+                    continue;
+                }
+                let tail_set: HashSet<&str> =
+                    tail_key.aliases().iter().map(String::as_str).collect();
+                if !tail_set.is_subset(&head_set) {
+                    continue;
+                }
+                let mut diff = head_set.difference(&tail_set);
+                let Some(&new_alias) = diff.next() else {
+                    continue;
+                };
+                if diff.next().is_some() {
+                    continue;
+                }
+                let single_key = SubplanKey::new(vec![new_alias.to_string()]);
+                let Some(&single_idx) = node_dict.get(&single_key) else {
+                    continue;
+                };
+
+                let mut connected = parsed_joins.is_empty();
+                let mut has_non_equi = false;
+                for (t1, t2, is_eq) in &parsed_joins {
+                    let touches = (t1 == new_alias && tail_set.contains(t2.as_str()))
+                        || (t2 == new_alias && tail_set.contains(t1.as_str()));
+                    if touches {
+                        connected = true;
+                        if !*is_eq {
+                            has_non_equi = true;
+                        }
+                    }
+                }
+                if !connected && !parsed_joins.is_empty() {
+                    // Allow cross-join transition only if no join-filtered edge matches.
+                    continue;
+                }
+
+                let nilj_type = if tail_key.len() == 1 {
+                    4 // single-table prefix
+                } else if has_non_equi {
+                    3 // non-equijoin: disallow NILJ
+                } else {
+                    2 // equijoin
+                };
+                edges_head.push(head_idx);
+                edges_tail.push(tail_idx);
+                edges_cost_node1.push(tail_idx);
+                edges_cost_node2.push(single_idx);
+                nilj.push(nilj_type);
+            }
+        }
+
+        finalize_flow_graph(
+            nodes,
+            final_node,
+            edges_head,
+            edges_tail,
+            edges_cost_node1,
+            edges_cost_node2,
+            nilj,
+            true_cards,
+            min_val,
+            max_val,
+            cost_model,
+        )
+    }
+
     /// Build a `FlowGraph` from a `QueryRep` (or return None if the query has < 2 tables or no subset graph).
     pub fn from_qrep(
         qrep: &QueryRep,
@@ -165,48 +336,7 @@ impl FlowGraph {
             }
         }
 
-        if edges_head.is_empty() {
-            return None;
-        }
-
-        // Precompute true costs and optimal flow loss with ground truth.
-        let m = edges_head.len();
-        let mut true_c = vec![1.0f32; m];
-        let mut dgdx_dummy = vec![0.0f32; n * m];
-        let mut g = vec![0.0f32; n * n];
-        let mut q = vec![0.0f32; m * n];
-
-        compute_optimization_variables(
-            &true_cards,
-            min_val,
-            max_val,
-            &edges_cost_node1,
-            &edges_cost_node2,
-            &edges_head,
-            &edges_tail,
-            &nilj,
-            n,
-            m,
-            cost_model,
-            &mut true_c,
-            &mut dgdx_dummy,
-            &mut g,
-            &mut q,
-        );
-
-        let inv_g = match invert_matrix(&g, n) {
-            Ok(inv) => inv,
-            Err(_) => return None,
-        };
-
-        let mut g_v = vec![0.0f32; n];
-        g_v[final_node] = 1.0;
-        let v = mat_vec_mul(&inv_g, &g_v, n, n);
-
-        // Compute optimal flow loss: sum_i true_c[i] * (Q v)_i^2
-        let opt_flow_loss = compute_flow_cost(&edges_head, &edges_tail, &q, &v, &true_c, n, m);
-
-        Some(Self {
+        finalize_flow_graph(
             nodes,
             final_node,
             edges_head,
@@ -215,10 +345,77 @@ impl FlowGraph {
             edges_cost_node2,
             nilj,
             true_cards,
-            opt_flow_loss: opt_flow_loss.max(1e-6),
-            true_c,
-        })
+            min_val,
+            max_val,
+            cost_model,
+        )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_flow_graph(
+    nodes: Vec<SubplanKey>,
+    final_node: usize,
+    edges_head: Vec<usize>,
+    edges_tail: Vec<usize>,
+    edges_cost_node1: Vec<usize>,
+    edges_cost_node2: Vec<usize>,
+    nilj: Vec<i32>,
+    true_cards: Vec<f32>,
+    min_val: f64,
+    max_val: f64,
+    cost_model: FlowCostModel,
+) -> Option<FlowGraph> {
+    if edges_head.is_empty() {
+        return None;
+    }
+
+    let n = nodes.len();
+    let m = edges_head.len();
+    let mut true_c = vec![1.0f32; m];
+    let mut dgdx_dummy = vec![0.0f32; n * m];
+    let mut g = vec![0.0f32; n * n];
+    let mut q = vec![0.0f32; m * n];
+
+    compute_optimization_variables(
+        &true_cards,
+        min_val,
+        max_val,
+        &edges_cost_node1,
+        &edges_cost_node2,
+        &edges_head,
+        &edges_tail,
+        &nilj,
+        n,
+        m,
+        cost_model,
+        &mut true_c,
+        &mut dgdx_dummy,
+        &mut g,
+        &mut q,
+    );
+
+    let inv_g = invert_matrix(&g, n).ok()?;
+
+    let mut g_v = vec![0.0f32; n];
+    g_v[final_node] = 1.0;
+    let v = mat_vec_mul(&inv_g, &g_v, n, n);
+
+    // Compute optimal flow loss: sum_i true_c[i] * (Q v)_i^2
+    let opt_flow_loss = compute_flow_cost(&edges_head, &edges_tail, &q, &v, &true_c, n, m);
+
+    Some(FlowGraph {
+        nodes,
+        final_node,
+        edges_head,
+        edges_tail,
+        edges_cost_node1,
+        edges_cost_node2,
+        nilj,
+        true_cards,
+        opt_flow_loss: opt_flow_loss.max(1e-6),
+        true_c,
+    })
 }
 
 /// Compute optimization variables: edge costs, derivatives dgdxT, Laplacian G, and incidence matrix Q.
@@ -892,6 +1089,54 @@ mod tests {
             fg.nilj.contains(&3),
             "Expected non-equijoin transition edge to get nilj=3, got {:?}",
             fg.nilj
+        );
+    }
+
+    #[test]
+    fn test_flow_graph_from_subplans_single_path_and_diamond() {
+        let single_tbl = vec![(SubplanKey::new(vec!["a".into()]), 100.0)];
+        assert!(
+            FlowGraph::from_subplans(&single_tbl, &[], 0.0, 10.0, FlowCostModel::HashJoin)
+                .is_none()
+        );
+
+        // 3-table single executed path: a, b, c, (a,b), (a,b,c)
+        let chain = vec![
+            (SubplanKey::new(vec!["a".into()]), 100.0),
+            (SubplanKey::new(vec!["b".into()]), 200.0),
+            (SubplanKey::new(vec!["c".into()]), 50.0),
+            (SubplanKey::new(vec!["a".into(), "b".into()]), 150.0),
+            (
+                SubplanKey::new(vec!["a".into(), "b".into(), "c".into()]),
+                80.0,
+            ),
+        ];
+        let joins = vec!["a.id = b.a_id".to_string(), "b.id = c.b_id".to_string()];
+        let fg = FlowGraph::from_subplans(&chain, &joins, 0.0, 10.0, FlowCostModel::HashJoin)
+            .expect("chain subplans should yield a FlowGraph");
+        assert_eq!(fg.nodes.len(), 5);
+        assert!(fg.opt_flow_loss.is_finite() && fg.opt_flow_loss > 0.0);
+
+        let ests: Vec<f32> = fg
+            .true_cards
+            .iter()
+            .map(|&c| ((c.ln() - 0.0) / 10.0) * 1.1)
+            .collect();
+        let (loss, grads) =
+            evaluate_flow_loss(&ests, &fg, 0.0, 10.0, FlowCostModel::HashJoin, true).unwrap();
+        assert!(loss.is_finite());
+        assert_eq!(grads.len(), fg.nodes.len());
+        assert!(grads.iter().all(|g| g.is_finite()));
+
+        // Multi-path diamond adds (b, c) alternative edge into (a, b, c).
+        let mut diamond = chain;
+        diamond.push((SubplanKey::new(vec!["b".into(), "c".into()]), 60.0));
+        let fg_d = FlowGraph::from_subplans(&diamond, &joins, 0.0, 10.0, FlowCostModel::HashJoin)
+            .expect("diamond subplans should yield a FlowGraph");
+        assert_eq!(fg_d.nodes.len(), 6);
+        assert!(
+            fg_d.edges_head.len() > fg.edges_head.len(),
+            "diamond should contain both join paths"
         );
     }
 }
