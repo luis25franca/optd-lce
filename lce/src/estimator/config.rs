@@ -135,6 +135,15 @@ pub fn default_flow_mse_weight() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Reads `OPTD_FLOW_BATCH_SIZE` (defaulting to `8` to smooth single-query FlowLoss updates).
+pub fn default_flow_batch_size() -> usize {
+    std::env::var("OPTD_FLOW_BATCH_SIZE")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|n| n.max(1))
+        .unwrap_or(8)
+}
+
 pub(super) fn default_selfsupervised_factor() -> f64 {
     std::env::var("OPTD_JGMP_SELFSUPERVISED_FACTOR")
         .ok()
@@ -202,10 +211,7 @@ impl Default for EstimatorConfig {
                 .unwrap_or(true),
             flow_weight: default_flow_weight(),
             flow_mse_weight: default_flow_mse_weight(),
-            flow_batch_size: std::env::var("OPTD_FLOW_BATCH_SIZE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1),
+            flow_batch_size: default_flow_batch_size(),
             model_type: std::env::var("OPTD_MODEL_TYPE")
                 .map(|v| match v.to_lowercase().as_str() {
                     "jgmp" => ModelType::Jgmp,

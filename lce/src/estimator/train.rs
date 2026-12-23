@@ -5,7 +5,10 @@ use candle_core::{Device, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 
 use crate::featurizer::Featurizer;
-use crate::flow_loss::{FlowCostModel, candle_surrogate_loss, evaluate_flow_loss};
+use crate::flow_loss::{
+    DEFAULT_FLOW_GRAD_CLIP_NORM, FlowCostModel, candle_surrogate_loss, clip_grad_l2_norm,
+    evaluate_flow_loss,
+};
 use crate::model::{AnyModel, ModelConfig, ModelType};
 use crate::qrep::load_qdata;
 use crate::training::{
@@ -231,7 +234,7 @@ fn run_flow_loss_epoch(
                     Err(_) => continue,
                 };
 
-                let (q_loss, q_grad) = match evaluate_flow_loss(
+                let (q_loss, mut q_grad) = match evaluate_flow_loss(
                     &preds_vec,
                     graph,
                     min_val,
@@ -242,6 +245,7 @@ fn run_flow_loss_epoch(
                     Ok(res) if res.0.is_finite() && res.1.iter().all(|g| g.is_finite()) => res,
                     _ => continue,
                 };
+                clip_grad_l2_norm(&mut q_grad, DEFAULT_FLOW_GRAD_CLIP_NORM);
 
                 let mut surrogate = match candle_surrogate_loss(&preds, &q_grad, dev) {
                     Ok(s) => s,

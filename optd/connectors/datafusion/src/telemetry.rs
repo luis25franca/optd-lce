@@ -41,8 +41,8 @@ use datafusion_datasource::memory::MemorySourceConfig;
 use datafusion_datasource::source::DataSourceExec;
 use futures::StreamExt;
 use lce::estimator::{
-    CardinalityEstimator, EvalMetrics, LossType, default_device, default_flow_cost_model,
-    default_flow_mse_weight, default_flow_weight, default_loss_type,
+    CardinalityEstimator, EvalMetrics, LossType, default_device, default_flow_batch_size,
+    default_flow_cost_model, default_flow_mse_weight, default_flow_weight, default_loss_type,
 };
 use lce::featurizer::{
     ColumnStat, Featurizer, FeaturizerConfig, Predicate, PredicateValue, normalize_cmp_op,
@@ -599,7 +599,7 @@ impl OnlineLceTrainer {
             flow_cost_model: default_flow_cost_model(),
             flow_weight: default_flow_weight(),
             flow_mse_weight: default_flow_mse_weight(),
-            flow_batch_size: 1,
+            flow_batch_size: default_flow_batch_size(),
             raw_reservoir: Vec::new(),
             queries_ingested: 0,
             online_queries_ingested: 0,

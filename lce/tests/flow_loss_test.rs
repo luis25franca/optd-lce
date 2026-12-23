@@ -53,14 +53,15 @@ fn test_synthetic_flow_loss_and_gradients() {
     let n = nodes.len();
     let final_node = 5;
 
-    // Edges:
+    // Edges (two competing join paths into [t1, t2, t3]):
     // 0: source -> 0 [t1]
     // 1: source -> 1 [t2]
     // 2: source -> 2 [t3]
     // 3: 0 [t1] + 1 [t2] -> 3 [t1, t2]
     // 4: 1 [t2] + 2 [t3] -> 4 [t2, t3]
     // 5: 3 [t1, t2] + 2 [t3] -> 5 [t1, t2, t3]
-    let edges_head = vec![0, 1, 2, 3, 4, 5];
+    // 6: 4 [t2, t3] + 0 [t1] -> 5 [t1, t2, t3]
+    let edges_head = vec![0, 1, 2, 3, 4, 5, 5];
     let edges_tail = vec![
         SOURCE_NODE_CONST,
         SOURCE_NODE_CONST,
@@ -68,6 +69,7 @@ fn test_synthetic_flow_loss_and_gradients() {
         0, // tail: [t1]
         1, // tail: [t2]
         3, // tail: [t1, t2]
+        4, // tail: [t2, t3]
     ];
     let edges_cost_node1 = vec![
         SOURCE_NODE_CONST,
@@ -76,6 +78,7 @@ fn test_synthetic_flow_loss_and_gradients() {
         0, // t1
         1, // t2
         3, // [t1, t2]
+        4, // [t2, t3]
     ];
     let edges_cost_node2 = vec![
         SOURCE_NODE_CONST,
@@ -84,8 +87,9 @@ fn test_synthetic_flow_loss_and_gradients() {
         1, // t2
         2, // t3
         2, // t3
+        0, // t1
     ];
-    let nilj = vec![0, 0, 0, 4, 4, 2];
+    let nilj = vec![0, 0, 0, 4, 4, 2, 2];
     let true_cards = vec![100.0f32, 200.0, 300.0, 50.0, 75.0, 10.0];
 
     let min_val = 0.0;

@@ -60,8 +60,8 @@ use crate::model::{AnyModel, ModelConfig};
 pub use config::{
     BitmapType, CHECKPOINT_FORMAT_VERSION, EstimatorConfig, EstimatorPredicate, EstimatorValue,
     EvalMetrics, LossType, SubplanQuery, canonical_cache_key, canonical_join, canonical_predicate,
-    default_device, default_flow_cost_model, default_flow_mse_weight, default_flow_weight,
-    default_loss_type,
+    default_device, default_flow_batch_size, default_flow_cost_model, default_flow_mse_weight,
+    default_flow_weight, default_loss_type,
 };
 pub use train::{compute_mse_loss, compute_mse_loss_weighted};
 

@@ -8,7 +8,10 @@ use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 
 use crate::estimator::{EstimatorConfig, LossType, compute_mse_loss};
 use crate::featurizer::Predicate;
-use crate::flow_loss::{FlowCostModel, FlowGraph, candle_surrogate_loss, evaluate_flow_loss};
+use crate::flow_loss::{
+    DEFAULT_FLOW_GRAD_CLIP_NORM, FlowCostModel, FlowGraph, candle_surrogate_loss,
+    clip_grad_l2_norm, evaluate_flow_loss,
+};
 use crate::jgmp_featurizer::{
     DEFAULT_UNKNOWN_TABLE_ROWS, JgmpBatch, JgmpEdge, JgmpFeaturizer, JgmpGraph,
     alias_to_table_name, extract_jgmp_samples,
@@ -241,7 +244,7 @@ pub fn run_jgmp_flow_chunk_step(
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            let (q_loss, q_grad) = match evaluate_flow_loss(
+            let (q_loss, mut q_grad) = match evaluate_flow_loss(
                 &preds_vec,
                 flow_graph,
                 0.0,
@@ -252,6 +255,7 @@ pub fn run_jgmp_flow_chunk_step(
                 Ok(res) if res.0.is_finite() && res.1.iter().all(|g| g.is_finite()) => res,
                 _ => continue,
             };
+            clip_grad_l2_norm(&mut q_grad, DEFAULT_FLOW_GRAD_CLIP_NORM);
             let mut surrogate = match candle_surrogate_loss(&preds, &q_grad, dev) {
                 Ok(s) => s,
                 Err(_) => continue,

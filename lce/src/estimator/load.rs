@@ -9,8 +9,8 @@ use crate::model::{AnyModel, ModelConfig, ModelType};
 use super::CardinalityEstimator;
 use super::config::{
     BitmapType, CHECKPOINT_FORMAT_VERSION, Checkpoint, LossType, SubplanQuery, default_device,
-    default_enable_cache, default_flow_mse_weight, default_flow_weight, default_loss_type,
-    default_selfsupervised_factor,
+    default_enable_cache, default_flow_batch_size, default_flow_mse_weight, default_flow_weight,
+    default_loss_type, default_selfsupervised_factor,
 };
 
 fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: BitmapType) {
@@ -84,7 +84,7 @@ impl CardinalityEstimator {
             true,
             default_flow_weight(),
             default_flow_mse_weight(),
-            1,
+            default_flow_batch_size(),
             trained_at,
         )
     }
@@ -279,7 +279,7 @@ impl CardinalityEstimator {
             true,
             default_flow_weight(),
             default_flow_mse_weight(),
-            1,
+            default_flow_batch_size(),
             0.0,
         ))
     }
@@ -320,7 +320,7 @@ impl CardinalityEstimator {
             true,
             default_flow_weight(),
             default_flow_mse_weight(),
-            1,
+            default_flow_batch_size(),
             0.0,
         )
     }
@@ -392,7 +392,7 @@ impl CardinalityEstimator {
             true,
             default_flow_weight(),
             default_flow_mse_weight(),
-            1,
+            default_flow_batch_size(),
             0.0,
         )
     }
