@@ -118,6 +118,8 @@ pub struct OptdRunner {
     last_observation: Mutex<Option<StatementObservation>>,
     last_physical_plan: Mutex<Option<Arc<dyn datafusion::physical_plan::ExecutionPlan>>>,
     query_history: Option<QueryHistory>,
+    #[cfg(feature = "lce")]
+    estimate_recorder: Mutex<Option<optd_core::lce::EstimateRecorder>>,
 }
 
 /// Statistics source used while constructing query-local planner catalogs.
@@ -187,6 +189,8 @@ impl OptdRunner {
             last_observation: Mutex::new(None),
             last_physical_plan: Mutex::new(None),
             query_history: None,
+            #[cfg(feature = "lce")]
+            estimate_recorder: Mutex::new(None),
         }
     }
 
@@ -201,6 +205,8 @@ impl OptdRunner {
             last_observation: Mutex::new(None),
             last_physical_plan: Mutex::new(None),
             query_history: None,
+            #[cfg(feature = "lce")]
+            estimate_recorder: Mutex::new(None),
         }
     }
 
@@ -223,7 +229,18 @@ impl OptdRunner {
             last_observation: Mutex::new(None),
             last_physical_plan: Mutex::new(None),
             query_history: None,
+            #[cfg(feature = "lce")]
+            estimate_recorder: Mutex::new(None),
         }
+    }
+
+    /// Installs or clears the subplan estimate recorder attached to every optimization pass.
+    #[cfg(feature = "lce")]
+    pub fn set_estimate_recorder(&self, recorder: Option<optd_core::lce::EstimateRecorder>) {
+        *self
+            .estimate_recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
     }
 
     /// Enables SQL request history in this runner's persistent metadata database.
@@ -668,6 +685,17 @@ impl OptdRunner {
                 .await?
             }
         };
+        #[cfg(feature = "lce")]
+        let mut opt = opt;
+        #[cfg(feature = "lce")]
+        if let Some(recorder) = self
+            .estimate_recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            opt.analyses.set_estimate_recorder(Some(recorder));
+        }
         optimize(opt).map_err(|e| TryViaIrError::Failed(e.to_string()))
     }
 

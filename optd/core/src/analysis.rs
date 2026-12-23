@@ -608,6 +608,8 @@ pub struct AnalysisContext {
     column_sketches: ColumnSketchStore,
     #[cfg(feature = "lce")]
     lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
+    #[cfg(feature = "lce")]
+    estimate_recorder: Option<crate::lce::EstimateRecorder>,
 }
 
 impl AnalysisContext {
@@ -620,6 +622,8 @@ impl AnalysisContext {
             column_sketches: BTreeMap::new(),
             #[cfg(feature = "lce")]
             lce_estimator: None,
+            #[cfg(feature = "lce")]
+            estimate_recorder: None,
         }
     }
 
@@ -647,6 +651,29 @@ impl AnalysisContext {
     #[cfg(feature = "lce")]
     pub fn lce_estimator(&self) -> Option<&Arc<lce::estimator::CardinalityEstimator>> {
         self.lce_estimator.as_ref()
+    }
+
+    /// Attaches a recorder that captures the cardinality estimate returned for each supported
+    /// SPJ subplan during optimization or analysis.
+    #[cfg(feature = "lce")]
+    pub fn with_estimate_recorder(
+        mut self,
+        recorder: Option<crate::lce::EstimateRecorder>,
+    ) -> Self {
+        self.estimate_recorder = recorder;
+        self
+    }
+
+    /// Installs or clears the subplan estimate recorder on this analysis context.
+    #[cfg(feature = "lce")]
+    pub fn set_estimate_recorder(&mut self, recorder: Option<crate::lce::EstimateRecorder>) {
+        self.estimate_recorder = recorder;
+    }
+
+    /// Returns the subplan estimate recorder attached to this context, if any.
+    #[cfg(feature = "lce")]
+    pub fn estimate_recorder(&self) -> Option<&crate::lce::EstimateRecorder> {
+        self.estimate_recorder.as_ref()
     }
 
     /// Uses explicit V1 fallback assumptions for this analysis context.
@@ -734,6 +761,7 @@ impl AnalysisContext {
         cardinality_config: CardinalityEstimationConfig,
         column_sketches: ColumnSketchStore,
         #[cfg(feature = "lce")] lce_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
+        #[cfg(feature = "lce")] estimate_recorder: Option<crate::lce::EstimateRecorder>,
     ) -> Self {
         Self {
             analyses: AnalysisRegistry::new(),
@@ -742,6 +770,8 @@ impl AnalysisContext {
             column_sketches,
             #[cfg(feature = "lce")]
             lce_estimator,
+            #[cfg(feature = "lce")]
+            estimate_recorder,
         }
     }
 
@@ -759,6 +789,8 @@ impl AnalysisContext {
             column_sketches: self.column_sketches.clone(),
             #[cfg(feature = "lce")]
             lce_estimator: self.lce_estimator.clone(),
+            #[cfg(feature = "lce")]
+            estimate_recorder: self.estimate_recorder.clone(),
         }
     }
 

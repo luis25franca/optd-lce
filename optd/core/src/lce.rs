@@ -39,6 +39,117 @@ static LCE_HITS: AtomicU64 = AtomicU64::new(0);
 static LCE_FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static LCE_PASSTHROUGHS: AtomicU64 = AtomicU64::new(0);
 
+// Benchmark-only control mode (`v1_light`): uses V1 row counts with the same lightweight
+// `unknown_for_columns` output profile and cross-query canonical-signature cache as LCE.
+static V1_LIGHT_MODE: AtomicBool = AtomicBool::new(false);
+static V1_LIGHT_CACHE: OnceLock<RwLock<std::collections::HashMap<String, f64>>> = OnceLock::new();
+
+/// Shared map recording the optimizer's actual cardinality estimate per canonical subplan signature.
+pub type EstimateRecorder = Arc<Mutex<std::collections::HashMap<String, f64>>>;
+
+/// Enables or disables benchmark-only `v1_light` control mode.
+///
+/// Off by default; standard `CardinalityEstimationV1` behavior is untouched when disabled.
+pub fn set_v1_light_mode(enabled: bool) {
+    V1_LIGHT_MODE.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether benchmark-only `v1_light` control mode is enabled.
+#[inline]
+pub fn is_v1_light_mode() -> bool {
+    V1_LIGHT_MODE.load(Ordering::Relaxed)
+}
+
+/// Clears the cross-query canonical cache used by `v1_light` control mode.
+pub fn clear_v1_light_cache() {
+    if let Some(cache) = V1_LIGHT_CACHE.get()
+        && let Ok(mut guard) = cache.write()
+    {
+        guard.clear();
+    }
+}
+
+fn v1_light_cache() -> &'static RwLock<std::collections::HashMap<String, f64>> {
+    V1_LIGHT_CACHE.get_or_init(|| RwLock::new(std::collections::HashMap::new()))
+}
+
+fn resolve_qualified_col(col: &str) -> String {
+    if let Some((tbl, name)) = col.split_once('.') {
+        format!("{}.{}", lce::resolve_table_alias(tbl), name)
+    } else {
+        col.to_string()
+    }
+}
+
+/// Build `(full_signature, table_set_key)` after normalizing table aliases and join order.
+pub fn canonical_resolved_signature(
+    tables: &[String],
+    joins: &[String],
+    predicates: &[Predicate],
+) -> (String, String) {
+    let mut resolved_tables: Vec<String> = tables
+        .iter()
+        .map(|t| lce::resolve_table_alias(t).to_string())
+        .collect();
+    resolved_tables.sort();
+    resolved_tables.dedup();
+    let table_key = resolved_tables.join(",");
+
+    let mut resolved_joins: Vec<String> = joins
+        .iter()
+        .map(|j| {
+            if let Some((l, r)) = j.split_once('=') {
+                let l_res = resolve_qualified_col(l.trim());
+                let r_res = resolve_qualified_col(r.trim());
+                lce::estimator::canonical_join(&format!("{l_res} = {r_res}"))
+            } else {
+                j.trim().to_string()
+            }
+        })
+        .collect();
+    resolved_joins.sort();
+    resolved_joins.dedup();
+
+    let resolved_preds: Vec<Predicate> = predicates
+        .iter()
+        .map(|p| Predicate {
+            column: resolve_qualified_col(&p.column),
+            operator: p.operator.clone(),
+            value: p.value.clone(),
+        })
+        .collect();
+
+    let full_sig =
+        lce::canonical_subplan_signature(&resolved_tables, &resolved_joins, &resolved_preds);
+    (full_sig, table_key)
+}
+
+fn record_estimate_with_features(analyses: &AnalysisContext, features: &LceFeatures, rows: f64) {
+    if let Some(recorder) = analyses.estimate_recorder()
+        && !features.unsupported
+        && !features.tables.is_empty()
+    {
+        let (sig, _) =
+            canonical_resolved_signature(&features.tables, &features.joins, &features.predicates);
+        if let Ok(mut guard) = recorder.lock() {
+            guard.insert(sig, rows.max(1.0));
+        }
+    }
+}
+
+/// Records a V1 cardinality estimate when an `estimate_recorder` is attached to `analyses`.
+pub fn record_v1_estimate_if_recording(
+    ctx: &QueryContext,
+    analyses: &AnalysisContext,
+    op: Operator,
+    rows: f64,
+) {
+    if analyses.estimate_recorder().is_some() {
+        let features = LceFeatureExtractor::extract(op, ctx);
+        record_estimate_with_features(analyses, &features, rows);
+    }
+}
+
 /// Snapshot of LCE estimation lookup counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LceStats {
@@ -119,9 +230,12 @@ pub fn is_lce_active() -> bool {
 }
 
 /// Returns `true` when LCE is enabled AND either `analyses` carries a context-local
-/// estimator or a global estimator is installed.
+/// estimator, a global estimator is installed, or benchmark `v1_light` control mode is active.
 #[inline]
 pub fn is_lce_active_for(analyses: &AnalysisContext) -> bool {
+    if is_v1_light_mode() {
+        return true;
+    }
     if !is_use_lce_enabled() {
         return false;
     }
@@ -902,6 +1016,36 @@ impl CachedAnalysis for LceCardinalityEstimation {
             return CardinalityEstimationV1::get_shared(ctx, analyses, op);
         }
 
+        if is_v1_light_mode() && analyses.lce_estimator().is_none() && !features.tables.is_empty() {
+            let (sig, _) = canonical_resolved_signature(
+                &features.tables,
+                &features.joins,
+                &features.predicates,
+            );
+            let cached = v1_light_cache()
+                .read()
+                .ok()
+                .and_then(|g| g.get(&sig).copied());
+            let clamped_rows = if let Some(rows) = cached {
+                LCE_HITS.fetch_add(1, Ordering::Relaxed);
+                rows.max(1.0)
+            } else {
+                LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                let prof = CardinalityEstimationV1::get_shared(ctx, analyses, op)?;
+                let rows = prof.rows.value.max(1.0);
+                if let Ok(mut g) = v1_light_cache().write() {
+                    g.insert(sig, rows);
+                }
+                rows
+            };
+            record_estimate_with_features(analyses, &features, clamped_rows);
+            let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
+            return Ok(Arc::new(CardinalityProfile::unknown_for_columns(
+                clamped_rows,
+                output_columns,
+            )));
+        }
+
         let pred_rows = if !features.tables.is_empty() {
             let estimator = analyses
                 .lce_estimator()
@@ -910,9 +1054,9 @@ impl CachedAnalysis for LceCardinalityEstimation {
             if let Some(estimator) = estimator {
                 let query = SubplanQuery {
                     query_name: None,
-                    tables: features.tables,
-                    predicates: features.predicates,
-                    joins: features.joins,
+                    tables: features.tables.clone(),
+                    predicates: features.predicates.clone(),
+                    joins: features.joins.clone(),
                 };
                 estimator.estimate_one(&query).ok()
             } else {
@@ -925,6 +1069,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
         if let Some(pred_rows) = pred_rows {
             LCE_HITS.fetch_add(1, Ordering::Relaxed);
             let clamped_rows = pred_rows.max(1.0);
+            record_estimate_with_features(analyses, &features, clamped_rows);
             let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
             return Ok(Arc::new(CardinalityProfile::unknown_for_columns(
                 clamped_rows,
@@ -934,7 +1079,9 @@ impl CachedAnalysis for LceCardinalityEstimation {
 
         LCE_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         // Fallback to V1 analytical estimates.
-        CardinalityEstimationV1::get_shared(ctx, analyses, op)
+        let prof = CardinalityEstimationV1::get_shared(ctx, analyses, op)?;
+        record_estimate_with_features(analyses, &features, prof.rows.value);
+        Ok(prof)
     }
 }
 
@@ -1775,6 +1922,68 @@ mod tests {
         assert!(
             LceFeatureExtractor::extract(f_or, &ctx).unsupported,
             "cross-table OR predicate must be marked unsupported"
+        );
+    }
+
+    #[test]
+    fn test_estimate_recorder_and_v1_light_mode() {
+        let mut ctx = QueryContext::new();
+        let a_id =
+            ColumnData::with_qualifier("id".to_string(), DataType::Int64, "items".to_string())
+                .add(&mut ctx);
+        let scan = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("items"),
+            columns: vec![a_id],
+        })
+        .add(&mut ctx);
+        ctx.set_root(scan);
+
+        let catalog = Arc::new(MemoryCatalog::new("default", "public"));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            DataType::Int64,
+            false,
+        )]));
+        crate::Catalog::create_table(catalog.as_ref(), TableRef::bare("items"), schema, None)
+            .unwrap();
+        crate::Catalog::set_table_statistics(
+            catalog.as_ref(),
+            TableRef::bare("items"),
+            crate::TableStatistics {
+                row_count: Some(250),
+                size_bytes: None,
+                column_statistics: Default::default(),
+                constraints: Default::default(),
+            },
+        )
+        .unwrap();
+
+        // 1. Recorder captures V1 estimate via record_v1_estimate_if_recording.
+        let rec: EstimateRecorder = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut analyses = AnalysisContext::new(Arc::clone(&catalog) as Arc<dyn crate::Catalog>)
+            .with_estimate_recorder(Some(Arc::clone(&rec)));
+        let v1_prof = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, scan).unwrap();
+        record_v1_estimate_if_recording(&ctx, &analyses, scan, v1_prof.rows.value);
+        let (expected_sig, _) = canonical_resolved_signature(&["items".to_string()], &[], &[]);
+        assert_eq!(rec.lock().unwrap().get(&expected_sig).copied(), Some(250.0));
+
+        // 2. v1_light mode returns unknown_for_columns and caches across AnalysisContexts.
+        clear_v1_light_cache();
+        set_v1_light_mode(true);
+        let rec2: EstimateRecorder = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let mut light_analyses =
+            AnalysisContext::new(catalog).with_estimate_recorder(Some(Arc::clone(&rec2)));
+        assert!(is_lce_active_for(&light_analyses));
+        let light_prof =
+            LceCardinalityEstimation::get_shared(&ctx, &mut light_analyses, scan).unwrap();
+        set_v1_light_mode(false);
+        clear_v1_light_cache();
+
+        assert_eq!(light_prof.rows.value, 250.0);
+        assert_eq!(
+            rec2.lock().unwrap().get(&expected_sig).copied(),
+            Some(250.0)
         );
     }
 }

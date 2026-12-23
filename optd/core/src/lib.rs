@@ -846,6 +846,8 @@ pub struct PlannedQuery {
     column_sketches: analysis::ColumnSketchStore,
     #[cfg(feature = "lce")]
     lce_estimator: Option<Arc<::lce::estimator::CardinalityEstimator>>,
+    #[cfg(feature = "lce")]
+    estimate_recorder: Option<lce::EstimateRecorder>,
 }
 
 impl PlannedQuery {
@@ -858,6 +860,8 @@ impl PlannedQuery {
             column_sketches: Default::default(),
             #[cfg(feature = "lce")]
             lce_estimator: None,
+            #[cfg(feature = "lce")]
+            estimate_recorder: None,
         }
     }
 
@@ -875,6 +879,19 @@ impl PlannedQuery {
     #[cfg(feature = "lce")]
     pub fn lce_estimator(&self) -> Option<&Arc<::lce::estimator::CardinalityEstimator>> {
         self.lce_estimator.as_ref()
+    }
+
+    /// Attaches a recorder that captures optimizer cardinality estimates for subsequent analyses.
+    #[cfg(feature = "lce")]
+    pub fn with_estimate_recorder(mut self, recorder: Option<lce::EstimateRecorder>) -> Self {
+        self.estimate_recorder = recorder;
+        self
+    }
+
+    /// Returns the subplan estimate recorder retained with this plan.
+    #[cfg(feature = "lce")]
+    pub fn estimate_recorder(&self) -> Option<&lce::EstimateRecorder> {
+        self.estimate_recorder.as_ref()
     }
 
     /// Uses explicit V1 cardinality fallback assumptions for later analysis.
@@ -902,6 +919,8 @@ impl PlannedQuery {
             self.column_sketches.clone(),
             #[cfg(feature = "lce")]
             self.lce_estimator.clone(),
+            #[cfg(feature = "lce")]
+            self.estimate_recorder.clone(),
         )
     }
 
@@ -948,6 +967,8 @@ impl OptimizerContext {
             column_sketches: self.analyses.planned_sketches(),
             #[cfg(feature = "lce")]
             lce_estimator: self.analyses.lce_estimator().cloned(),
+            #[cfg(feature = "lce")]
+            estimate_recorder: self.analyses.estimate_recorder().cloned(),
         }
     }
 }
