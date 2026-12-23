@@ -423,7 +423,7 @@ impl LceFeatureExtractor {
                 single_inst,
                 &mut branch_feats,
             );
-            if branch_feats.predicates.is_empty() {
+            if branch_feats.unsupported || branch_feats.predicates.is_empty() {
                 return None;
             }
             let mut encoded_preds = Vec::with_capacity(branch_feats.predicates.len());
@@ -486,6 +486,8 @@ impl LceFeatureExtractor {
                     Self::try_extract_general_or(exprs, ctx, aliases, single_inst)
                 {
                     features.predicates.push(or_pred);
+                } else {
+                    features.unsupported = true;
                 }
             }
             ExprData::Unary { op, expr: inner } => match op {
@@ -502,6 +504,8 @@ impl LceFeatureExtractor {
                             operator: "not_in".to_string(),
                             value: PredicateValue::List(values),
                         });
+                    } else {
+                        features.unsupported = true;
                     }
                 }
                 UnaryOp::IsNull => {
@@ -512,6 +516,8 @@ impl LceFeatureExtractor {
                             operator: "is_null".to_string(),
                             value: PredicateValue::Null,
                         });
+                    } else {
+                        features.unsupported = true;
                     }
                 }
                 UnaryOp::IsNotNull => {
@@ -522,9 +528,13 @@ impl LceFeatureExtractor {
                             operator: "is_not_null".to_string(),
                             value: PredicateValue::Null,
                         });
+                    } else {
+                        features.unsupported = true;
                     }
                 }
-                _ => {}
+                _ => {
+                    features.unsupported = true;
+                }
             },
             ExprData::Binary { op, left, right } => {
                 let (col_opt, lit_opt, flipped) = if let (Some(col), Some(lit)) = (
@@ -572,7 +582,10 @@ impl LceFeatureExtractor {
                             ">="
                         }
                     }
-                    _ => return,
+                    _ => {
+                        features.unsupported = true;
+                        return;
+                    }
                 };
 
                 if let (Some(col), Some(lit)) = (col_opt, lit_opt) {
@@ -583,7 +596,11 @@ impl LceFeatureExtractor {
                             operator: op_str.to_string(),
                             value: val,
                         });
+                    } else {
+                        features.unsupported = true;
                     }
+                } else {
+                    features.unsupported = true;
                 }
             }
             ExprData::Like {
@@ -608,10 +625,16 @@ impl LceFeatureExtractor {
                             operator: op_str.to_string(),
                             value: val,
                         });
+                    } else {
+                        features.unsupported = true;
                     }
+                } else {
+                    features.unsupported = true;
                 }
             }
-            _ => {}
+            _ => {
+                features.unsupported = true;
+            }
         }
     }
 
@@ -1583,5 +1606,175 @@ mod tests {
         let v1_prof = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, sort_lim).unwrap();
         let lce_prof = LceCardinalityEstimation::get_shared(&ctx, &mut analyses, sort_lim).unwrap();
         assert_eq!(lce_prof.rows.value, v1_prof.rows.value);
+    }
+
+    #[test]
+    fn test_extract_marks_unmodeled_predicates_unsupported() {
+        use crate::{Join, JoinType, Selection};
+
+        let mut ctx = QueryContext::new();
+        let dim_id =
+            ColumnData::with_qualifier("dim_id".to_string(), DataType::Int64, "fact".to_string())
+                .add(&mut ctx);
+        let b = ColumnData::with_qualifier("b".to_string(), DataType::Int64, "fact".to_string())
+            .add(&mut ctx);
+        let pat = ColumnData::with_qualifier("pat".to_string(), DataType::Utf8, "fact".to_string())
+            .add(&mut ctx);
+        let s = ColumnData::with_qualifier("s".to_string(), DataType::Utf8, "fact".to_string())
+            .add(&mut ctx);
+        let dim_pk =
+            ColumnData::with_qualifier("id".to_string(), DataType::Int64, "dim".to_string())
+                .add(&mut ctx);
+        let dim_a = ColumnData::with_qualifier("a".to_string(), DataType::Int64, "dim".to_string())
+            .add(&mut ctx);
+
+        let scan_fact = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("fact"),
+            columns: vec![dim_id, b, pat, s],
+        })
+        .add(&mut ctx);
+        let scan_dim = OperatorData::Scan(Scan {
+            execution: crate::Execution::Logical,
+            table: TableRef::bare("dim"),
+            columns: vec![dim_pk, dim_a],
+        })
+        .add(&mut ctx);
+
+        // 1. Arithmetic predicate: b + dim_id = 3
+        let b_ref = ExprData::ColumnRef(b).add(&mut ctx);
+        let dim_id_ref = ExprData::ColumnRef(dim_id).add(&mut ctx);
+        let add_expr = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: b_ref,
+            right: dim_id_ref,
+        }
+        .add(&mut ctx);
+        let three = ExprData::Literal(ScalarValue::Int64(3)).add(&mut ctx);
+        let arith_pred = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: add_expr,
+            right: three,
+        }
+        .add(&mut ctx);
+        let f_arith = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: arith_pred,
+            input: scan_fact,
+        })
+        .add(&mut ctx);
+        assert!(
+            LceFeatureExtractor::extract(f_arith, &ctx).unsupported,
+            "arithmetic predicate b + dim_id = 3 must be marked unsupported"
+        );
+
+        // 2. Non-literal LIKE pattern: s LIKE pat
+        let s_ref = ExprData::ColumnRef(s).add(&mut ctx);
+        let pat_ref = ExprData::ColumnRef(pat).add(&mut ctx);
+        let like_expr = ExprData::Like {
+            negated: false,
+            expr: s_ref,
+            pattern: pat_ref,
+            case_insensitive: false,
+        }
+        .add(&mut ctx);
+        let f_like = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: like_expr,
+            input: scan_fact,
+        })
+        .add(&mut ctx);
+        assert!(
+            LceFeatureExtractor::extract(f_like, &ctx).unsupported,
+            "non-literal LIKE pattern must be marked unsupported"
+        );
+
+        // 3. Unsupported binary operator: b + 1
+        let one = ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx);
+        let unsupported_bin = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: ExprData::ColumnRef(b).add(&mut ctx),
+            right: one,
+        }
+        .add(&mut ctx);
+        let f_bin = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: unsupported_bin,
+            input: scan_fact,
+        })
+        .add(&mut ctx);
+        assert!(
+            LceFeatureExtractor::extract(f_bin, &ctx).unsupported,
+            "unsupported binary op must be marked unsupported"
+        );
+
+        // 4. Non-equi join residual: fact.b + dim.a = 3
+        let join_sum = ExprData::Binary {
+            op: BinaryOp::Add,
+            left: ExprData::ColumnRef(b).add(&mut ctx),
+            right: ExprData::ColumnRef(dim_a).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let join_on_arith = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: join_sum,
+            right: ExprData::Literal(ScalarValue::Int64(3)).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let j_arith = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on: join_on_arith,
+            outer: scan_dim,
+            inner: scan_fact,
+        })
+        .add(&mut ctx);
+        assert!(
+            LceFeatureExtractor::extract(j_arith, &ctx).unsupported,
+            "non-equi join residual must be marked unsupported"
+        );
+
+        // 5. Cross-table OR predicate: dim.a = 1 OR fact.b = 2
+        let eq_on = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(dim_pk).add(&mut ctx),
+            right: ExprData::ColumnRef(dim_id).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let j_inner = OperatorData::Join(Join {
+            execution: crate::Execution::Logical,
+            join_type: JoinType::Inner,
+            on: eq_on,
+            outer: scan_dim,
+            inner: scan_fact,
+        })
+        .add(&mut ctx);
+        let dim_eq = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(dim_a).add(&mut ctx),
+            right: ExprData::Literal(ScalarValue::Int64(1)).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let fact_eq = ExprData::Binary {
+            op: BinaryOp::Eq,
+            left: ExprData::ColumnRef(b).add(&mut ctx),
+            right: ExprData::Literal(ScalarValue::Int64(2)).add(&mut ctx),
+        }
+        .add(&mut ctx);
+        let cross_or = ExprData::Nary {
+            op: NaryOp::Or,
+            exprs: vec![dim_eq, fact_eq],
+        }
+        .add(&mut ctx);
+        let f_or = OperatorData::Selection(Selection {
+            execution: crate::Execution::Logical,
+            predicate: cross_or,
+            input: j_inner,
+        })
+        .add(&mut ctx);
+        assert!(
+            LceFeatureExtractor::extract(f_or, &ctx).unsupported,
+            "cross-table OR predicate must be marked unsupported"
+        );
     }
 }
