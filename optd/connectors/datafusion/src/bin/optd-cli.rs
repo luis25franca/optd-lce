@@ -181,27 +181,43 @@ impl InteractiveOnlineLce {
 #[cfg(not(feature = "lce"))]
 struct InteractiveOnlineLce;
 
+fn build_session_config(args: &Args) -> Option<SessionConfig> {
+    #[cfg(feature = "lce")]
+    let lce_online = args.lce_online;
+    #[cfg(not(feature = "lce"))]
+    let lce_online = false;
+
+    if !(args.logical
+        || args.no_log_explain_steps
+        || args.target_partitions.is_some()
+        || lce_online)
+    {
+        return None;
+    }
+
+    let mut optd_config = OptdExtensionConfig::default();
+    optd_config.physical_planning = !args.logical;
+    optd_config.log_explain_steps = !args.no_log_explain_steps;
+    let mut config = SessionConfig::new()
+        .with_information_schema(true)
+        .with_option_extension(optd_config);
+    #[cfg(feature = "lce")]
+    if args.lce_online {
+        config = optd_datafusion::telemetry::disable_dynamic_filters(config);
+    }
+    if let Some(target_partitions) = args.target_partitions {
+        config = config.with_target_partitions(target_partitions);
+    }
+    Some(config)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
 
-    let session = if args.logical || args.no_log_explain_steps || args.target_partitions.is_some() {
-        let mut optd_config = OptdExtensionConfig::default();
-        optd_config.physical_planning = !args.logical;
-        optd_config.log_explain_steps = !args.no_log_explain_steps;
-        let mut config = SessionConfig::new()
-            .with_information_schema(true)
-            .with_option_extension(optd_config);
-        #[cfg(feature = "lce")]
-        if args.lce_online {
-            config = optd_datafusion::telemetry::disable_dynamic_filters(config);
-        }
-        if let Some(target_partitions) = args.target_partitions {
-            config = config.with_target_partitions(target_partitions);
-        }
-        SessionContext::new_with_config(config)
-    } else {
-        session_context_with_information_schema()
+    let session = match build_session_config(&args) {
+        Some(config) => SessionContext::new_with_config(config),
+        None => session_context_with_information_schema(),
     };
     let catalog_db = if let Some(path) = args.catalog_db.as_ref() {
         let options = SqliteConnectOptions::new()
@@ -287,16 +303,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     );
                     trainer = trainer.with_constraints(pks, fks);
                 }
+                let epochs = args.lce_epochs.max(1);
                 eprintln!(
                     "[lce-online] enabled ({:?}) on {} table(s), retrain every {} queries, epochs={}",
                     kind,
                     tables.len(),
                     args.lce_retrain_interval.max(1),
-                    args.lce_epochs
+                    epochs
                 );
                 Some(InteractiveOnlineLce {
                     trainer,
-                    epochs: args.lce_epochs,
+                    epochs,
                     lr: 0.0005,
                     batch_size: 32,
                     save_path: args.lce_save_model.clone(),
@@ -511,6 +528,9 @@ fn log_explain_steps(runner: &OptdRunner, statement: &str) -> Result<(), Box<dyn
 }
 
 fn log_explain_step_metrics(steps: &[ExplainStep]) -> Result<(), Box<dyn Error>> {
+    if steps.is_empty() {
+        return Ok(());
+    }
     let schema = Arc::new(Schema::new(vec![
         Field::new("step", DataType::Int64, false),
         Field::new("iteration", DataType::Int64, true),
@@ -571,16 +591,61 @@ fn split_complete_statements(sql: &str) -> (Vec<String>, String) {
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut in_line_comment = false;
+    let mut block_comment_depth = 0usize;
     let mut chars = sql.chars().peekable();
 
     while let Some(ch) = chars.next() {
         current.push(ch);
-        match ch {
-            '\'' if in_single_quote && chars.peek() == Some(&'\'') => {
-                current.push(chars.next().unwrap());
+        if in_line_comment {
+            if ch == '\n' {
+                in_line_comment = false;
             }
-            '\'' => in_single_quote = !in_single_quote,
-            ';' if !in_single_quote => {
+            continue;
+        }
+        if block_comment_depth > 0 {
+            if ch == '/' && chars.peek() == Some(&'*') {
+                current.push(chars.next().unwrap());
+                block_comment_depth += 1;
+            } else if ch == '*' && chars.peek() == Some(&'/') {
+                current.push(chars.next().unwrap());
+                block_comment_depth -= 1;
+            }
+            continue;
+        }
+        if in_single_quote {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_single_quote = false;
+                }
+            }
+            continue;
+        }
+        if in_double_quote {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    current.push(chars.next().unwrap());
+                } else {
+                    in_double_quote = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '-' if chars.peek() == Some(&'-') => {
+                current.push(chars.next().unwrap());
+                in_line_comment = true;
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                current.push(chars.next().unwrap());
+                block_comment_depth = 1;
+            }
+            '\'' => in_single_quote = true,
+            '"' => in_double_quote = true,
+            ';' => {
                 let statement = current.trim().trim_end_matches(';').trim();
                 if !statement.is_empty() {
                     statements.push(statement.to_string());
@@ -615,9 +680,36 @@ mod tests {
     }
 
     #[test]
+    fn handles_comments_and_double_quoted_identifiers() {
+        let sql = "-- don't; split here\nSELECT \"col;name\" /* a; 'b' /* nested; */ */ FROM t; SELECT 2;";
+        assert_eq!(
+            split_statements(sql),
+            vec![
+                "-- don't; split here\nSELECT \"col;name\" /* a; 'b' /* nested; */ */ FROM t",
+                "SELECT 2",
+            ]
+        );
+    }
+
+    #[test]
     fn returns_incomplete_trailing_statement_for_repl() {
         let (statements, trailing) = split_complete_statements("SELECT 1; SELECT 2");
         assert_eq!(statements, vec!["SELECT 1"]);
         assert_eq!(trailing.trim(), "SELECT 2");
+    }
+
+    #[cfg(feature = "lce")]
+    #[test]
+    fn lce_online_alone_disables_dynamic_filters() {
+        use super::{Args, build_session_config};
+        use clap::Parser;
+
+        let args = Args::parse_from(["optd-cli", "--job", "--lce-online"]);
+        let cfg =
+            build_session_config(&args).expect("--lce-online must build a custom session config");
+        assert!(
+            !optd_datafusion::telemetry::has_dynamic_filters_enabled(&cfg),
+            "dynamic filters must be disabled when --lce-online is set"
+        );
     }
 }
