@@ -894,22 +894,23 @@ impl OnlineLceTrainer {
         let target_featurizer = estimator.featurizer().clone();
         let flow_cm = (self.loss_type == LossType::FlowLoss).then_some(self.flow_cost_model);
         if flow_cm.is_some() {
-            // Merge subtrees across repeated observations of the same query name so alternative
-            // join paths accumulated over time enrich each query's FlowGraph.
+            // Merge subtrees across repeated executions sharing the same canonical root
+            // signature so distinct CLI/online query names enrich each query's FlowGraph.
             let mut merged_order: Vec<String> = Vec::new();
             let mut merged_by_name: HashMap<String, RawQueryTelemetry> = HashMap::new();
             for &(qname, raw) in telemetry {
-                let entry = merged_by_name.entry(qname.to_string()).or_insert_with(|| {
-                    merged_order.push(qname.to_string());
+                let merge_key = flow_merge_key(qname, raw);
+                let entry = merged_by_name.entry(merge_key.clone()).or_insert_with(|| {
+                    merged_order.push(merge_key);
                     RawQueryTelemetry::default()
                 });
                 merge_raw_query_telemetry(entry, raw);
             }
-            for (idx, qname) in merged_order.iter().enumerate() {
-                let raw = &merged_by_name[qname];
+            for (idx, merge_key) in merged_order.iter().enumerate() {
+                let raw = &merged_by_name[merge_key];
                 let exp = build_query_experience_from_raw_telemetry_with_flow(
                     raw,
-                    qname,
+                    merge_key,
                     &target_featurizer,
                     idx as u64,
                     flow_cm,
@@ -1102,6 +1103,20 @@ pub fn collect_raw_query_telemetry_with_resolver(
         subtrees: deduped,
         plan_has_limit,
     }
+}
+
+fn flow_merge_key(qname: &str, raw: &RawQueryTelemetry) -> String {
+    raw.subtrees
+        .iter()
+        .filter(|s| s.tables.len() >= 2)
+        .map(|s| {
+            let (sig, _) =
+                optd_core::lce::canonical_resolved_signature(&s.tables, &s.joins, &s.predicates);
+            (s.tables.len(), sig)
+        })
+        .max()
+        .map(|(_, sig)| sig)
+        .unwrap_or_else(|| qname.to_string())
 }
 
 fn merge_raw_query_telemetry(dst: &mut RawQueryTelemetry, src: &RawQueryTelemetry) {
@@ -4288,5 +4303,65 @@ mod tests {
 
         optd_core::lce::lce_global_state().set_estimator(None);
         optd_core::lce::set_use_lce(false);
+    }
+
+    #[test]
+    fn test_online_flow_loss_merges_distinct_qnames_by_canonical_signature() {
+        let tables = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let sub = |tbls: &[&str], joins: &[&str], actual_rows: f64| SubtreeTelemetry {
+            tables: tbls.iter().map(|s| (*s).to_string()).collect(),
+            joins: joins.iter().map(|s| (*s).to_string()).collect(),
+            predicates: vec![],
+            actual_rows,
+        };
+        let q1 = RawQueryTelemetry {
+            subtrees: vec![
+                sub(&["a"], &[], 100.0),
+                sub(&["b"], &[], 200.0),
+                sub(&["c"], &[], 150.0),
+                sub(&["a", "b"], &["a.id = b.a_id"], 250.0),
+                sub(&["a", "b", "c"], &["a.id = b.a_id", "b.c_id = c.id"], 400.0),
+            ],
+            plan_has_limit: false,
+        };
+        let q2 = RawQueryTelemetry {
+            subtrees: vec![
+                sub(&["a"], &[], 100.0),
+                sub(&["b"], &[], 200.0),
+                sub(&["c"], &[], 150.0),
+                sub(&["b", "c"], &["b.c_id = c.id"], 180.0),
+                sub(&["a", "b", "c"], &["a.id = b.a_id", "b.c_id = c.id"], 400.0),
+            ],
+            plan_has_limit: false,
+        };
+
+        let mut trainer = OnlineLceTrainer::new(
+            LceModelKind::MscnSampleBm,
+            tables,
+            tiny_sample_context(&["a", "b", "c"]),
+            HashMap::new(),
+            DEFAULT_RESERVOIR_CAPACITY,
+            10,
+        )
+        .with_loss_config(LossType::FlowLoss, FlowCostModel::HashJoin, 1.0, 0.1);
+        trainer.hidden_size = 16;
+        trainer.num_layers = 1;
+
+        trainer
+            .train_on_telemetry(&[("cli_q1", &q1), ("cli_q2", &q2)], 1, 0.001, 4)
+            .expect("merged FlowLoss training should succeed");
+        assert_eq!(trainer.replay_buffer.queries.len(), 1);
+        let fg = trainer.replay_buffer.queries[0]
+            .flow_graph
+            .as_ref()
+            .expect("merged FlowGraph attached");
+        assert!(
+            fg.nodes
+                .contains(&SubplanKey::new(vec!["a".into(), "b".into()]))
+        );
+        assert!(
+            fg.nodes
+                .contains(&SubplanKey::new(vec!["b".into(), "c".into()]))
+        );
     }
 }

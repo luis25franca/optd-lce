@@ -1183,6 +1183,7 @@ impl CardinalityEstimator {
                     0.0
                 };
 
+                self.trained_at = unix_now();
                 self.clear_cache();
                 return Ok(EvalMetrics {
                     val_loss,
@@ -1363,8 +1364,65 @@ impl CardinalityEstimator {
                 batch_size,
                 &dev,
             );
+            self.trained_at = unix_now();
             self.clear_cache();
             Ok(final_metrics)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::estimator::BitmapType;
+    use crate::replay_buffer::{QueryExperience, ReservoirReplayBuffer};
+    use crate::training::Sample;
+
+    #[test]
+    fn test_set_loss_config_preserves_weights_after_fine_tune_from_replay() {
+        let mut est = CardinalityEstimator::new_cold_start_from_schema(
+            &["orders".to_string()],
+            HashMap::new(),
+            &[],
+            BitmapType::None,
+            Some(16),
+            Some(1),
+        );
+        est.set_check_experience(false);
+        est.set_fallback_unseen(false);
+        let f = est.featurizer();
+        let fd = f.get_features_from_json(None, &["orders".to_string()], &[], &[]);
+        let y = f.normalize_val(500.0, None) as f32;
+        let sample = Sample::from_feature_dict(
+            &fd,
+            y,
+            f.max_tables,
+            f.table_features_len,
+            f.max_preds,
+            f.max_pred_len,
+            f.max_joins,
+            f.join_features_len,
+        )
+        .with_query_features(vec!["orders".to_string()], vec![], vec![]);
+        let mut buf = ReservoirReplayBuffer::new(16, 1);
+        buf.add_query(QueryExperience::new("q1".into(), None, vec![sample], 0));
+
+        est.fine_tune_from_replay(&buf, 5, 0.01, 1, Device::Cpu)
+            .unwrap();
+        assert!(est.trained_at > 0.0);
+
+        let probe = SubplanQuery {
+            query_name: None,
+            tables: vec!["orders".to_string()],
+            predicates: vec![],
+            joins: vec![],
+        };
+        let pred_before = est.estimate_one(&probe).unwrap();
+        est.set_loss_config(LossType::FlowLoss, FlowCostModel::HashJoin, true, 4);
+        let pred_after = est.estimate_one(&probe).unwrap();
+        assert!(
+            (pred_before - pred_after).abs() < 1e-6,
+            "set_loss_config must not wipe weights after fine_tune_from_replay: {pred_before} vs {pred_after}"
+        );
     }
 }

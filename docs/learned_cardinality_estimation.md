@@ -207,7 +207,9 @@ log-cardinality space with AdamW:
    telemetry into `raw_reservoir` (tracking online retrain cadence independently via
    `online_queries_ingested`), runs periodic retraining on the bounded reservoir snapshot, and
    installs the trained estimator in `optd_core::lce::lce_global_state()`. Continuing from an
-   existing model's weights is opt-in (`with_continue_from_weights(true)`). By default,
+   existing model's weights is opt-in (`with_continue_from_weights(true)`). Loss selection and
+   FlowLoss weights are configured via `OnlineLceTrainer::with_loss_config` (or the `OPTD_LOSS_TYPE`
+   / `OPTD_FLOW_*` environment variables). By default,
    `OnlineLceTrainer` preserves `fallback_unseen = true` outside `lce-benchmark` (which opts
    out explicitly via `with_fallback_unseen(Some(false))`). JGMP tracks actually trained tables
    and joins (`trained_tables` / `trained_joins`) rather than merely registered vocabulary.
@@ -325,6 +327,10 @@ Startup paths are centralized in `lce/src/paths.rs` (`LcePaths`, `lce_paths()`,
 | `OPTD_LCE_BENCHMARK_DATA_DIR` | `optd/connectors/datafusion/data/job` (JOB) / `optd/connectors/datafusion/data/tpch/sf-0.1` (TPC-H) | Default Parquet dir for `lce-benchmark` |
 | `OPTD_LCE_BENCHMARK_QUERIES` | `optd/connectors/datafusion/tests/slt/{job,tpch}/results` | Default query dir for `lce-benchmark` |
 | `OPTD_LOSS_TYPE` | `mse` | `mse` or `flow` (`FlowLoss`) |
+| `OPTD_FLOW_COST_MODEL` | `hashjoin` | FlowLoss edge cost model (`hashjoin` or `c`) |
+| `OPTD_FLOW_WEIGHT` | `1.0` | Weight on the FlowLoss term |
+| `OPTD_FLOW_MSE_WEIGHT` | `0.0` | Auxiliary MSE anchor weight during FlowLoss training |
+| `OPTD_FLOW_BATCH_SIZE` | `8` | Number of queries per FlowLoss gradient update |
 | `OPTD_JGMP_SELFSUPERVISED_FACTOR` | `1.0` | JGMP monotonicity loss weight |
 | `OPTD_LCE_DEVICE` | CUDA if available, else CPU | `cpu` or `cuda` |
 | `OPTD_LCE_CACHE` | `true` | Enable/disable `CardinalityEstimator` subplan cache |
@@ -465,9 +471,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   operators outside SPJ scope (`Aggregation`, `Limit`, and non-inner joins) lazily reconstruct
   and rescale V1 column profiles via `resolve_child_profile_for_downstream` to match the
   LCE-estimated child row count.
-- **Online `FlowLoss`:** `FlowLoss` is implemented for offline QueryRep training and replay
-  entries with attached `FlowGraph`s, but `build_query_experience_from_raw_telemetry` in
-  `telemetry.rs` does not yet construct a `FlowGraph` from DataFusion execution telemetry.
+- **Online `FlowLoss`:** Implemented via `build_query_experience_from_raw_telemetry_with_flow`
+  and canonical root-signature merging across repeated executions. Single-execution online plans
+  contain only one join path (where the normalized FlowLoss gradient is zero) and therefore rely
+  on `OPTD_FLOW_MSE_WEIGHT` until alternative join orders for the same query signature are
+  observed and merged.
 - **CLI PK/FK constraints:** `optd-cli` currently wires primary/foreign keys only for `--job`
   and `--tpch`, and `OptdRunner::configured_key_constraints()` returns `None` for persistent
   catalogs. Other schemas without explicit `OptdRunner::with_table_constraints(...)` receive

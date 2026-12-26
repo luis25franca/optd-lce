@@ -226,9 +226,14 @@ pub fn run_jgmp_flow_chunk_step(
 ) -> Result<Option<f64>, Box<dyn std::error::Error>> {
     let mut batch_surrogates = Vec::new();
     let mut batch_loss_sum = 0.0f64;
+    let mut rng = rand::thread_rng();
 
     for &(graphs, flow_graph) in chunk_flows {
-        let graph_refs: Vec<&JgmpGraph> = graphs.iter().collect();
+        let dropped: Vec<JgmpGraph> = graphs
+            .iter()
+            .map(|g| dropout_unknown_ids(g, UNKNOWN_DROPOUT_P, &mut rng))
+            .collect();
+        let graph_refs: Vec<&JgmpGraph> = dropped.iter().collect();
         let batch = match JgmpBatch::from_graphs(&graph_refs, num_joins, dev) {
             Ok(b) => b,
             Err(_) => continue,

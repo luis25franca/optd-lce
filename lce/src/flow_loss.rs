@@ -116,8 +116,15 @@ impl FlowGraph {
                     return None;
                 };
                 let (lhs, rhs) = j.split_once(op)?;
-                let t1 = lhs.trim().split('.').next()?.trim().to_string();
-                let t2 = rhs.trim().split('.').next()?.trim().to_string();
+                let parse_tbl = |side: &str| {
+                    let s = side.trim();
+                    s.rsplit_once('.')
+                        .map(|(t, _)| t.trim())
+                        .unwrap_or(s)
+                        .to_string()
+                };
+                let t1 = parse_tbl(lhs);
+                let t2 = parse_tbl(rhs);
                 if t1.is_empty() || t2.is_empty() {
                     None
                 } else {
@@ -143,14 +150,15 @@ impl FlowGraph {
             }
         }
 
-        // 2. Multi-table join edges: `tail -> head` when `|head| == |tail| + 1` and `tail ⊂ head`.
+        // 2. Multi-table join edges: allow both left-deep (`|head| == |tail| + 1`) and bushy
+        // binary splits (`tail ⊂ head` with `comp = head \ tail` present in `node_dict`).
         for (head_idx, head_key) in nodes.iter().enumerate() {
             if head_key.len() < 2 {
                 continue;
             }
             let head_set: HashSet<&str> = head_key.aliases().iter().map(String::as_str).collect();
             for (tail_idx, tail_key) in nodes.iter().enumerate() {
-                if head_key.len() != tail_key.len() + 1 {
+                if tail_key.is_empty() || tail_key.len() >= head_key.len() {
                     continue;
                 }
                 let tail_set: HashSet<&str> =
@@ -158,23 +166,26 @@ impl FlowGraph {
                 if !tail_set.is_subset(&head_set) {
                     continue;
                 }
-                let mut diff = head_set.difference(&tail_set);
-                let Some(&new_alias) = diff.next() else {
-                    continue;
-                };
-                if diff.next().is_some() {
+                let comp_aliases: Vec<String> = head_set
+                    .difference(&tail_set)
+                    .map(|&s| s.to_string())
+                    .collect();
+                if comp_aliases.is_empty() {
                     continue;
                 }
-                let single_key = SubplanKey::new(vec![new_alias.to_string()]);
-                let Some(&single_idx) = node_dict.get(&single_key) else {
+                let comp_key = SubplanKey::new(comp_aliases);
+                let Some(&comp_idx) = node_dict.get(&comp_key) else {
                     continue;
                 };
+                let comp_set: HashSet<&str> =
+                    comp_key.aliases().iter().map(String::as_str).collect();
 
                 let mut connected = parsed_joins.is_empty();
                 let mut has_non_equi = false;
                 for (t1, t2, is_eq) in &parsed_joins {
-                    let touches = (t1 == new_alias && tail_set.contains(t2.as_str()))
-                        || (t2 == new_alias && tail_set.contains(t1.as_str()));
+                    let touches = (tail_set.contains(t1.as_str())
+                        && comp_set.contains(t2.as_str()))
+                        || (tail_set.contains(t2.as_str()) && comp_set.contains(t1.as_str()));
                     if touches {
                         connected = true;
                         if !*is_eq {
@@ -187,17 +198,17 @@ impl FlowGraph {
                     continue;
                 }
 
-                let nilj_type = if tail_key.len() == 1 {
+                let nilj_type = if comp_key.len() > 1 || has_non_equi {
+                    3 // bushy or non-equijoin: disallow NILJ
+                } else if tail_key.len() == 1 {
                     4 // single-table prefix
-                } else if has_non_equi {
-                    3 // non-equijoin: disallow NILJ
                 } else {
                     2 // equijoin
                 };
                 edges_head.push(head_idx);
                 edges_tail.push(tail_idx);
                 edges_cost_node1.push(tail_idx);
-                edges_cost_node2.push(single_idx);
+                edges_cost_node2.push(comp_idx);
                 nilj.push(nilj_type);
             }
         }
@@ -1490,5 +1501,84 @@ mod tests {
         clip_grad_l2_norm(&mut big, DEFAULT_FLOW_GRAD_CLIP_NORM);
         let norm = (big[0] * big[0] + big[1] * big[1]).sqrt();
         assert!((norm - DEFAULT_FLOW_GRAD_CLIP_NORM).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_from_subplans_schema_qualified_names() {
+        let subplans = vec![
+            (SubplanKey::new(vec!["s2.items".into()]), 500.0),
+            (SubplanKey::new(vec!["s2.cats".into()]), 20.0),
+            (
+                SubplanKey::new(vec!["s2.items".into(), "s2.cats".into()]),
+                100.0,
+            ),
+        ];
+        let joins = vec!["s2.items.cat_id = s2.cats.id".to_string()];
+        let fg = FlowGraph::from_subplans(&subplans, &joins, 0.0, 10.0, FlowCostModel::HashJoin)
+            .expect("schema-qualified subplans should produce a valid FlowGraph");
+        assert_eq!(fg.nodes.len(), 3);
+        let yhat: Vec<f32> = fg
+            .true_cards
+            .iter()
+            .map(|&c| (c.max(1.0).ln() / 10.0).clamp(0.0, 1.0))
+            .collect();
+        let (loss, grad) =
+            evaluate_flow_loss(&yhat, &fg, 0.0, 10.0, FlowCostModel::HashJoin, true).unwrap();
+        assert!(loss.is_finite());
+        assert!(grad.iter().all(|g| g.is_finite()));
+    }
+
+    #[test]
+    fn test_from_subplans_bushy_four_table_plan() {
+        // Bushy plan (a ⋈ b) ⋈ (c ⋈ d) with no 3-table intermediate nodes.
+        let subplans = vec![
+            (SubplanKey::new(vec!["a".into()]), 100.0),
+            (SubplanKey::new(vec!["b".into()]), 200.0),
+            (SubplanKey::new(vec!["c".into()]), 150.0),
+            (SubplanKey::new(vec!["d".into()]), 80.0),
+            (SubplanKey::new(vec!["a".into(), "b".into()]), 300.0),
+            (SubplanKey::new(vec!["c".into(), "d".into()]), 120.0),
+            (
+                SubplanKey::new(vec!["a".into(), "b".into(), "c".into(), "d".into()]),
+                500.0,
+            ),
+        ];
+        let joins = vec![
+            "a.id = b.a_id".to_string(),
+            "b.c_id = c.id".to_string(),
+            "c.d_id = d.id".to_string(),
+        ];
+        let fg = FlowGraph::from_subplans(&subplans, &joins, 0.0, 10.0, FlowCostModel::HashJoin)
+            .expect("bushy 4-table plan should produce a reachable FlowGraph");
+        assert_eq!(fg.nodes.len(), 7);
+        let ab_idx = fg
+            .nodes
+            .iter()
+            .position(|k| k == &SubplanKey::new(vec!["a".into(), "b".into()]))
+            .unwrap();
+        let cd_idx = fg
+            .nodes
+            .iter()
+            .position(|k| k == &SubplanKey::new(vec!["c".into(), "d".into()]))
+            .unwrap();
+        let incoming: Vec<(usize, i32)> = fg
+            .edges_head
+            .iter()
+            .enumerate()
+            .filter(|&(_, &h)| h == fg.final_node)
+            .map(|(ei, _)| (fg.edges_tail[ei], fg.nilj[ei]))
+            .collect();
+        assert!(incoming.contains(&(ab_idx, 3)));
+        assert!(incoming.contains(&(cd_idx, 3)));
+
+        let yhat: Vec<f32> = fg
+            .true_cards
+            .iter()
+            .map(|&c| (c.max(1.0).ln() / 10.0).clamp(0.0, 1.0))
+            .collect();
+        let (loss, grad) =
+            evaluate_flow_loss(&yhat, &fg, 0.0, 10.0, FlowCostModel::HashJoin, true).unwrap();
+        assert!(loss.is_finite());
+        assert!(grad.iter().all(|g| g.is_finite()));
     }
 }
