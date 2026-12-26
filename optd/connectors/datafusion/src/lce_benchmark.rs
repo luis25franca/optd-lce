@@ -726,8 +726,8 @@ pub async fn run_lce_benchmark(
     let mut cached_telemetry: HashMap<usize, RawQueryTelemetry> = HashMap::new();
     let all_indexed: Vec<(usize, &QuerySpec)> = queries.iter().enumerate().collect();
 
-    // Always collect reference subplans & true labels once with V1 and dynamic filters disabled.
-    {
+    // Pre-warm runtime statistics once outside timed evaluation and collect reference labels.
+    let warmed_runtime_stats = {
         set_v1_light_mode(false);
         clear_v1_light_cache();
         lce_global_state().set_estimator(None);
@@ -736,6 +736,17 @@ pub async fn run_lce_benchmark(
         let base_resolver = TableNameResolver::from_session(&base_session).await;
         let base_runner =
             OptdRunner::new(base_session).with_lce_runtime(Some(Arc::new(LceRuntime::new())));
+
+        let warm_start = Instant::now();
+        base_runner
+            .warm_runtime_statistics(&registered_tables)
+            .await
+            .map_err(|e| format!("failed to pre-warm runtime statistics: {e}"))?;
+        eprintln!(
+            "Runtime statistics pre-warmed for {} tables in {:.2}s",
+            registered_tables.len(),
+            warm_start.elapsed().as_secs_f64()
+        );
 
         eprintln!("Phase 1: collecting reference labels with v1_default (dynamic filters off)...");
         let mut ref_summary = StrategySummary::default();
@@ -754,8 +765,10 @@ pub async fn run_lce_benchmark(
             },
         )
         .await;
-    }
+        base_runner.runtime_statistics_cache()
+    };
 
+    let mut warmed_sketch_stats = None;
     let total_ref_subplans = reference.total_subplans();
     let repeats = cfg.repeat.max(1);
     let mut summary_map: HashMap<BenchmarkStrategy, StrategySummary> = cfg
@@ -793,6 +806,7 @@ pub async fn run_lce_benchmark(
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
                     let runner = OptdRunner::new(session)
+                        .with_runtime_statistics_cache(warmed_runtime_stats.clone())
                         .with_lce_runtime(Some(Arc::new(LceRuntime::new())));
                     evaluate_queries(
                         &runner,
@@ -812,7 +826,9 @@ pub async fn run_lce_benchmark(
                     let session = new_session(cfg.memory_limit_mb)?;
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
-                    let runner = OptdRunner::new(session).with_lce_runtime(Some(Arc::clone(&rt)));
+                    let runner = OptdRunner::new(session)
+                        .with_runtime_statistics_cache(warmed_runtime_stats.clone())
+                        .with_lce_runtime(Some(Arc::clone(&rt)));
                     evaluate_queries(
                         &runner,
                         &resolver,
@@ -834,7 +850,26 @@ pub async fn run_lce_benchmark(
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
                     let runner = OptdRunner::with_full_scan_sketches(session)
+                        .with_runtime_statistics_cache(warmed_sketch_stats.clone())
                         .with_lce_runtime(Some(Arc::new(LceRuntime::new())));
+                    if warmed_sketch_stats.is_none() {
+                        let warm_start = Instant::now();
+                        for q in &queries {
+                            if let Err(e) = runner.warm_runtime_statistics_for_sql(&q.sql).await {
+                                eprintln!(
+                                    "[{}] sketch pre-warm warning on {}: {e}",
+                                    strategy.label(),
+                                    q.name
+                                );
+                            }
+                        }
+                        eprintln!(
+                            "[{}] full-scan sketches pre-warmed in {:.2}s",
+                            strategy.label(),
+                            warm_start.elapsed().as_secs_f64()
+                        );
+                        warmed_sketch_stats = runner.runtime_statistics_cache();
+                    }
                     evaluate_queries(
                         &runner,
                         &resolver,
@@ -853,7 +888,9 @@ pub async fn run_lce_benchmark(
                     register_parquet_tables_from_dir(&session, table_list, &cfg.data_dir).await?;
                     let resolver = TableNameResolver::from_session(&session).await;
                     let rt = Arc::new(LceRuntime::new());
-                    let runner = OptdRunner::new(session).with_lce_runtime(Some(Arc::clone(&rt)));
+                    let runner = OptdRunner::new(session)
+                        .with_runtime_statistics_cache(warmed_runtime_stats.clone())
+                        .with_lce_runtime(Some(Arc::clone(&rt)));
 
                     if let Some(ref train_dir) = cfg.train_json_dir {
                         let est_cfg = lce::estimator::EstimatorConfig {

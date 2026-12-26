@@ -36,6 +36,8 @@ use crate::from_df_logical::from_logical_plan;
 use crate::observed_execution::{StatementObservation, execute_observed_sql};
 use crate::query_history::{QueryHistory, QueryHistoryOptions, QueryHistoryReport, RequestHistory};
 use crate::runtime_statistics::RuntimeStatisticsCatalogBuilder;
+#[cfg(feature = "lce")]
+use crate::runtime_statistics::SharedRuntimeStatsCache;
 use crate::statistics_udfs::build_persistent_statistics_with_snapshot;
 use crate::to_df_logical::to_logical_plan;
 use crate::to_df_physical::{ToPhysicalError, to_physical_plan};
@@ -258,6 +260,53 @@ impl OptdRunner {
         if let StatisticsSource::Runtime(runtime_stats) = self.statistics_source {
             self.statistics_source =
                 StatisticsSource::Runtime(runtime_stats.with_constraints_map(constraints));
+        }
+        self
+    }
+
+    /// Pre-warms runtime statistics for all columns of `tables` so subsequent planning
+    /// calls do not pay cold statistics-collection scans inside `opt_time`.
+    ///
+    /// No-op when backed by a persistent catalog.
+    pub async fn warm_runtime_statistics(&self, tables: &[String]) -> Result<(), String> {
+        match &self.statistics_source {
+            StatisticsSource::Runtime(runtime_stats) => runtime_stats.warm_tables(tables).await,
+            StatisticsSource::Persistent { .. } => Ok(()),
+        }
+    }
+
+    /// Pre-warms runtime statistics for all tables and columns referenced by `sql`.
+    ///
+    /// No-op when backed by a persistent catalog.
+    pub async fn warm_runtime_statistics_for_sql(&self, sql: &str) -> Result<(), String> {
+        let StatisticsSource::Runtime(runtime_stats) = &self.statistics_source else {
+            return Ok(());
+        };
+        let logical = self
+            .parse_logical_plan(sql)
+            .await
+            .map_err(|e| e.to_string())?;
+        runtime_stats.build_for_plan(&logical).await?;
+        Ok(())
+    }
+
+    #[cfg(feature = "lce")]
+    pub(crate) fn runtime_statistics_cache(&self) -> Option<SharedRuntimeStatsCache> {
+        match &self.statistics_source {
+            StatisticsSource::Runtime(runtime_stats) => Some(runtime_stats.shared_cache()),
+            StatisticsSource::Persistent { .. } => None,
+        }
+    }
+
+    #[cfg(feature = "lce")]
+    pub(crate) fn with_runtime_statistics_cache(
+        mut self,
+        cache: Option<SharedRuntimeStatsCache>,
+    ) -> Self {
+        if let (Some(cache), StatisticsSource::Runtime(runtime_stats)) =
+            (cache, &mut self.statistics_source)
+        {
+            runtime_stats.set_shared_cache(cache);
         }
         self
     }

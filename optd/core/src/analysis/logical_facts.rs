@@ -217,11 +217,23 @@ impl ConstraintSet {
                 continue;
             };
             for value in values {
-                self.union_values(first.clone(), value);
+                self.equivalence_classes.union(first.clone(), value);
             }
         }
         for (value, literal) in &other.literal_equalities {
-            self.add_literal(value.clone(), literal.clone());
+            if matches!(literal, ScalarValue::Null(_)) {
+                self.contradictory = true;
+                continue;
+            }
+            let canonical = self.canonical(value);
+            self.non_null_values.insert(canonical.clone());
+            if let Some(existing) = self.literal_equalities.get(&canonical)
+                && existing != literal
+            {
+                self.contradictory = true;
+            } else {
+                self.literal_equalities.insert(canonical, literal.clone());
+            }
         }
         for (value, range) in &other.ranges {
             let canonical = self.canonical(value);
@@ -935,5 +947,50 @@ mod tests {
             facts.value_for_column(left_column).expect("left lineage"),
             facts.value_for_column(right_column).expect("right lineage"),
         ));
+    }
+
+    #[test]
+    fn merge_from_normalizes_equivalences_literals_and_ranges_once() {
+        let mut ctx = QueryContext::new();
+        let a = ColumnData::new("a", DataType::Int64).add(&mut ctx);
+        let b = ColumnData::new("b", DataType::Int64).add(&mut ctx);
+        let c = ColumnData::new("c", DataType::Int64).add(&mut ctx);
+        let va = ValueId::Derived(a);
+        let vb = ValueId::Derived(b);
+        let vc = ValueId::Derived(c);
+
+        // Merging compatible constraints across newly unified equivalence classes.
+        let mut left = ConstraintSet::default();
+        left.add_literal(va.clone(), ScalarValue::Int64(10));
+        left.add_range(vb.clone(), BinaryOp::GtEq, &ScalarValue::Int64(5));
+
+        let mut right = ConstraintSet::default();
+        right.union_values(va.clone(), vb.clone());
+        right.union_values(vb.clone(), vc.clone());
+        right.add_range(vc.clone(), BinaryOp::LtEq, &ScalarValue::Int64(20));
+
+        left.merge_from(&right);
+        assert!(!left.contradictory);
+        assert!(left.equivalence_classes.equivalent(&va, &vb));
+        assert!(left.equivalence_classes.equivalent(&va, &vc));
+        let canon = left.canonical(&va);
+        assert_eq!(
+            left.literal_equalities.get(&canon),
+            Some(&ScalarValue::Int64(10))
+        );
+        assert_eq!(
+            left.ranges.get(&canon).and_then(|r| r.lower),
+            Some((5.0, true))
+        );
+        assert_eq!(
+            left.ranges.get(&canon).and_then(|r| r.upper),
+            Some((20.0, true))
+        );
+
+        // Merging a conflicting literal across a newly unified class marks contradictory.
+        let mut conflict = ConstraintSet::default();
+        conflict.add_literal(vc.clone(), ScalarValue::Int64(99));
+        left.merge_from(&conflict);
+        assert!(left.contradictory);
     }
 }

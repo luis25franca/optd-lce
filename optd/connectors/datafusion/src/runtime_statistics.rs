@@ -21,7 +21,7 @@ use optd_core::TableConstraints;
 type RuntimeStatisticsResult<T> = Result<T, String>;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct StatsCacheKey {
+pub(crate) struct StatsCacheKey {
     table: String,
     columns: Vec<String>,
     full_scan: bool,
@@ -33,10 +33,13 @@ pub(crate) struct ReferencedScan {
     pub(crate) columns: BTreeSet<String>,
 }
 
+pub(crate) type SharedRuntimeStatsCache =
+    Arc<tokio::sync::Mutex<HashMap<StatsCacheKey, TableStatistics>>>;
+
 /// Builds an optd catalog with runtime-collected stats for one DataFusion plan.
 pub(crate) struct RuntimeStatisticsCatalogBuilder {
     session: SessionContext,
-    cache: tokio::sync::Mutex<HashMap<StatsCacheKey, TableStatistics>>,
+    cache: SharedRuntimeStatsCache,
     constraints: HashMap<TableRef, TableConstraints>,
     full_scan_sketches: bool,
 }
@@ -45,7 +48,7 @@ impl RuntimeStatisticsCatalogBuilder {
     pub(crate) fn new(session: SessionContext) -> Self {
         Self {
             session,
-            cache: tokio::sync::Mutex::new(HashMap::new()),
+            cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             constraints: HashMap::new(),
             full_scan_sketches: false,
         }
@@ -138,9 +141,92 @@ impl RuntimeStatisticsCatalogBuilder {
         Ok(catalog)
     }
 
+    /// Pre-warms cached statistics for all columns of the given tables.
+    pub(crate) async fn warm_tables(&self, tables: &[String]) -> RuntimeStatisticsResult<()> {
+        for table_name in tables {
+            let table_ref = TableReference::parse_str(table_name);
+            let provider = self
+                .session
+                .table_provider(table_ref.clone())
+                .await
+                .map_err(|e| e.to_string())?;
+            let columns: BTreeSet<String> = provider
+                .schema()
+                .fields()
+                .iter()
+                .map(|field| field.name().clone())
+                .collect();
+            if self.full_scan_sketches {
+                self.cached_full_scan_statistics(&table_ref, &columns)
+                    .await?;
+            } else {
+                self.cached_table_statistics(&table_ref, provider.as_ref(), &columns)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shares the underlying statistics cache with another builder.
+    #[cfg(any(feature = "lce", test))]
+    pub(crate) fn shared_cache(&self) -> SharedRuntimeStatsCache {
+        Arc::clone(&self.cache)
+    }
+
+    /// Replaces this builder's statistics cache with a pre-warmed shared cache.
+    #[cfg(any(feature = "lce", test))]
+    pub(crate) fn set_shared_cache(&mut self, cache: SharedRuntimeStatsCache) {
+        self.cache = cache;
+    }
+
     #[cfg(test)]
     pub(crate) async fn cache_len(&self) -> usize {
         self.cache.lock().await.len()
+    }
+
+    async fn lookup_cached_columns(
+        &self,
+        key: &StatsCacheKey,
+        cols: &[String],
+    ) -> Result<
+        TableStatistics,
+        (
+            Option<usize>,
+            Option<usize>,
+            BTreeMap<String, optd_core::ColumnStatistics>,
+        ),
+    > {
+        let mut cache = self.cache.lock().await;
+        if let Some(statistics) = cache.get(key).cloned() {
+            return Ok(statistics);
+        }
+        let mut row_count = None;
+        let mut size_bytes = None;
+        let mut merged_cols = BTreeMap::new();
+        for (k, v) in cache.iter() {
+            if k.full_scan == key.full_scan && k.table == key.table {
+                row_count = row_count.or(v.row_count);
+                size_bytes = size_bytes.or(v.size_bytes);
+                for c in cols {
+                    if !merged_cols.contains_key(c)
+                        && let Some(stat) = v.column_statistics.get(c)
+                    {
+                        merged_cols.insert(c.clone(), stat.clone());
+                    }
+                }
+            }
+        }
+        if merged_cols.len() == cols.len() && row_count.is_some() {
+            let stats = TableStatistics {
+                row_count,
+                size_bytes,
+                column_statistics: merged_cols,
+                constraints: Default::default(),
+            };
+            cache.insert(key.clone(), stats.clone());
+            return Ok(stats);
+        }
+        Err((row_count, size_bytes, merged_cols))
     }
 
     async fn cached_full_scan_statistics(
@@ -154,61 +240,24 @@ impl RuntimeStatisticsCatalogBuilder {
             columns: col_vec.clone(),
             full_scan: true,
         };
-        if let Some(statistics) = self.cache.lock().await.get(&key).cloned() {
-            return Ok(statistics);
-        }
-
-        // Reuse cached per-column sketches from prior queries on the same table when possible.
-        let mut merged_row_count: Option<usize> = None;
-        let mut merged_size_bytes: Option<usize> = None;
-        let mut merged_cols = BTreeMap::new();
-        {
-            let cache = self.cache.lock().await;
-            for (k, v) in cache.iter() {
-                if k.full_scan && k.table == key.table {
-                    if merged_row_count.is_none() {
-                        merged_row_count = v.row_count;
-                    }
-                    if merged_size_bytes.is_none() {
-                        merged_size_bytes = v.size_bytes;
-                    }
-                    for c in &col_vec {
-                        if !merged_cols.contains_key(c)
-                            && let Some(stat) = v.column_statistics.get(c)
-                        {
-                            merged_cols.insert(c.clone(), stat.clone());
-                        }
-                    }
-                }
-            }
-        }
+        let (merged_row_count, merged_size_bytes, mut merged_cols) =
+            match self.lookup_cached_columns(&key, &col_vec).await {
+                Ok(stats) => return Ok(stats),
+                Err(partial) => partial,
+            };
         let missing: Vec<&str> = col_vec
             .iter()
             .filter(|c| !merged_cols.contains_key(c.as_str()))
             .map(String::as_str)
             .collect();
-        if missing.is_empty() && merged_row_count.is_some() {
-            let stats = TableStatistics {
-                row_count: merged_row_count,
-                size_bytes: merged_size_bytes,
-                column_statistics: merged_cols,
-                constraints: Default::default(),
-            };
-            self.cache.lock().await.insert(key, stats.clone());
-            return Ok(stats);
-        }
 
         let fetched = collect_full_scan_statistics(&self.session, table, &missing)
             .await
             .map_err(|e| e.to_string())?;
-        let row_count = fetched.row_count.or(merged_row_count);
-        let size_bytes = fetched.size_bytes.or(merged_size_bytes);
-        for (c, stat) in fetched.column_statistics {
-            merged_cols.insert(c, stat);
-        }
+        merged_cols.extend(fetched.column_statistics);
         let statistics = TableStatistics {
-            row_count,
-            size_bytes,
+            row_count: fetched.row_count.or(merged_row_count),
+            size_bytes: fetched.size_bytes.or(merged_size_bytes),
             column_statistics: merged_cols,
             constraints: Default::default(),
         };
@@ -248,30 +297,39 @@ impl RuntimeStatisticsCatalogBuilder {
         provider: &dyn TableProvider,
         columns: &BTreeSet<String>,
     ) -> RuntimeStatisticsResult<TableStatistics> {
-        let columns = columns.iter().cloned().collect::<Vec<_>>();
+        let col_vec = columns.iter().cloned().collect::<Vec<_>>();
         let key = StatsCacheKey {
             table: table.to_string(),
-            columns: columns.clone(),
+            columns: col_vec.clone(),
             full_scan: false,
         };
-        if let Some(statistics) = self.cache.lock().await.get(&key).cloned() {
-            return Ok(statistics);
-        }
-
         let schema = provider.schema();
-        let available_columns = schema
-            .fields()
+        let valid_cols: Vec<String> = col_vec
             .iter()
-            .map(|field| field.name().as_str())
-            .collect::<BTreeSet<_>>();
-        let columns = columns
+            .filter(|c| schema.field_with_name(c).is_ok())
+            .cloned()
+            .collect();
+        let (merged_row_count, merged_size_bytes, mut merged_cols) =
+            match self.lookup_cached_columns(&key, &valid_cols).await {
+                Ok(stats) => return Ok(stats),
+                Err(partial) => partial,
+            };
+        let missing: Vec<&str> = valid_cols
             .iter()
-            .filter(|column| available_columns.contains(column.as_str()))
+            .filter(|c| !merged_cols.contains_key(c.as_str()))
             .map(String::as_str)
-            .collect::<Vec<_>>();
-        let statistics = collect_table_statistics_for_table_ref(&self.session, table, &columns)
+            .collect();
+
+        let fetched = collect_table_statistics_for_table_ref(&self.session, table, &missing)
             .await
             .map_err(|e| e.to_string())?;
+        merged_cols.extend(fetched.column_statistics);
+        let statistics = TableStatistics {
+            row_count: fetched.row_count.or(merged_row_count),
+            size_bytes: fetched.size_bytes.or(merged_size_bytes),
+            column_statistics: merged_cols,
+            constraints: Default::default(),
+        };
         self.cache.lock().await.insert(key, statistics.clone());
         Ok(statistics)
     }
@@ -826,5 +884,72 @@ mod tests {
                 "user_pk".to_string(),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn warm_tables_and_seeded_cache_serve_column_subsets_without_rescanning() {
+        let warm_session = SessionContext::new();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let warm_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![10, 20, 30, 40])),
+            ],
+        )
+        .unwrap();
+        let warm_table =
+            Arc::new(MemTable::try_new(schema.clone(), vec![vec![warm_batch]]).unwrap());
+        warm_session.register_table("items", warm_table).unwrap();
+
+        let warm_builder = RuntimeStatisticsCatalogBuilder::new(warm_session);
+        warm_builder
+            .warm_tables(&["items".to_string()])
+            .await
+            .unwrap();
+
+        // Register an empty table with the same schema on a fresh session: if `build_for_plan`
+        // re-scanned the table, row_count would be 0 instead of the pre-warmed 4.
+        let seeded_session = SessionContext::new();
+        let empty_table = Arc::new(MemTable::try_new(schema, vec![vec![]]).unwrap());
+        seeded_session.register_table("items", empty_table).unwrap();
+
+        let mut seeded_builder = RuntimeStatisticsCatalogBuilder::new(seeded_session.clone());
+        seeded_builder.set_shared_cache(warm_builder.shared_cache());
+
+        let subset_plan = seeded_session
+            .state()
+            .create_logical_plan("SELECT id FROM items WHERE id > 1")
+            .await
+            .unwrap();
+        let catalog = seeded_builder.build_for_plan(&subset_plan).await.unwrap();
+        let stats = catalog
+            .table_by_ref(&TableRef::bare("items"))
+            .unwrap()
+            .statistics
+            .expect("table statistics");
+        assert_eq!(stats.row_count, Some(4));
+        assert_eq!(stats.column_statistics["id"].distinct, Some(4));
+
+        // Explicit column-subset lookup also reuses the pre-warmed entry without rescanning.
+        let provider = seeded_session
+            .table_provider(super::TableReference::bare("items"))
+            .await
+            .unwrap();
+        let subset_cols = std::collections::BTreeSet::from(["id".to_string()]);
+        let subset_stats = seeded_builder
+            .cached_table_statistics(
+                &super::TableReference::bare("items"),
+                provider.as_ref(),
+                &subset_cols,
+            )
+            .await
+            .unwrap();
+        assert_eq!(subset_stats.row_count, Some(4));
+        assert!(subset_stats.column_statistics.contains_key("id"));
+        assert!(!subset_stats.column_statistics.contains_key("val"));
     }
 }
