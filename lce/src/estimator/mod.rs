@@ -132,6 +132,35 @@ pub struct CardinalityEstimator {
 }
 
 impl CardinalityEstimator {
+    /// Returns a cloned copy of this estimator (with copied neural network weights and
+    /// featurizer state) suitable for continued online fine-tuning without mutating
+    /// weights held by concurrent readers.
+    pub fn clone_for_retrain(
+        &self,
+        dev: candle_core::Device,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let weights = self.model.collect_weights();
+        let mut model = AnyModel::new(self.model_cfg.clone(), dev);
+        model.load_state_dict(&weights)?;
+        let mut cloned = Self::from_parts(
+            model,
+            self.featurizer.clone(),
+            self.jgmp_featurizer.clone(),
+            self.model_cfg.clone(),
+            self.loss_type,
+            self.flow_cost_model,
+            self.normalize_flow_loss,
+            self.flow_weight,
+            self.flow_mse_weight,
+            self.flow_batch_size,
+            self.trained_at,
+        );
+        cloned.selfsupervised_factor = self.selfsupervised_factor;
+        cloned.enable_cache = self.enable_cache;
+        cloned.fallback_unseen = self.fallback_unseen;
+        Ok(cloned)
+    }
+
     /// Returns unseen-feature counts observed by this estimator instance.
     pub fn unseen_stats(&self) -> UnseenStats {
         use std::sync::atomic::Ordering;

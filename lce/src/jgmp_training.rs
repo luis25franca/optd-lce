@@ -18,6 +18,29 @@ use crate::model::{AnyModel, ModelConfig, ModelType};
 use crate::qrep::load_qdata;
 use crate::training::shuffle_slice;
 
+/// Probability of replacing a node `table_id` or edge `join_id` with `UNKNOWN_ID` during JGMP training.
+pub(crate) const UNKNOWN_DROPOUT_P: f64 = 0.05;
+
+/// Clones `graph` and randomly replaces node/edge IDs with `UNKNOWN_ID` so the unknown embedding is trained.
+pub(crate) fn dropout_unknown_ids(
+    graph: &JgmpGraph,
+    drop_prob: f64,
+    rng: &mut impl rand::Rng,
+) -> JgmpGraph {
+    let mut g = graph.clone();
+    for n in &mut g.nodes {
+        if rng.gen_bool(drop_prob) {
+            n.table_id = crate::jgmp_featurizer::UNKNOWN_ID;
+        }
+    }
+    for e in &mut g.edges {
+        if rng.gen_bool(drop_prob) {
+            e.join_id = crate::jgmp_featurizer::UNKNOWN_ID;
+        }
+    }
+    g
+}
+
 /// Self-supervised monotonicity loss from `dbis-ukon/jgmp` (`CardinalityModel.loss_relation`):
 /// penalizes `preds_lesser > preds_greater` via `relu(preds_lesser - preds_greater)^2`.
 pub fn compute_relation_loss(
@@ -493,6 +516,7 @@ pub fn train_jgmp(
     let mut epochs_without_improvement = 0;
     let mut best_weights = None;
     let mut stopped_epoch = cfg.epochs;
+    let mut rng = rand::thread_rng();
 
     for epoch in 0..cfg.epochs {
         let mut indices: Vec<usize> = (0..train_graphs.len()).collect();
@@ -502,7 +526,11 @@ pub fn train_jgmp(
         let mut n_batches = 0usize;
 
         for chunk in indices.chunks(cfg.batch_size) {
-            let chunk_graphs: Vec<&JgmpGraph> = chunk.iter().map(|&i| &train_graphs[i]).collect();
+            let dropped: Vec<JgmpGraph> = chunk
+                .iter()
+                .map(|&i| dropout_unknown_ids(&train_graphs[i], UNKNOWN_DROPOUT_P, &mut rng))
+                .collect();
+            let chunk_graphs: Vec<&JgmpGraph> = dropped.iter().collect();
             let batch = match JgmpBatch::from_graphs(&chunk_graphs, num_joins, &dev) {
                 Ok(b) => b,
                 Err(e) => {

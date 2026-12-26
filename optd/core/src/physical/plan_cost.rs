@@ -102,10 +102,7 @@ fn estimate_profile(
     {
         return Ok(profile);
     }
-    let profile = CardinalityEstimationV1::get_shared(query, analyses, op)?;
-    #[cfg(feature = "lce")]
-    crate::lce::record_v1_estimate_if_recording(query, analyses, op, profile.rows.value);
-    Ok(profile)
+    CardinalityEstimationV1::get_shared(query, analyses, op)
 }
 
 impl Traversal {

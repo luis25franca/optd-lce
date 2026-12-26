@@ -786,12 +786,11 @@ impl TableSample {
                 }
                 continue;
             }
-            let parts: Vec<&str> = pred.column.split('.').collect();
-            let field_name = if parts.len() == 2 {
-                parts[1]
-            } else {
-                &pred.column
-            };
+            let field_name = pred
+                .column
+                .rsplit_once('.')
+                .map(|(_, c)| c)
+                .unwrap_or(&pred.column);
 
             let Some(col_vals) = self.columns.get(field_name) else {
                 return false;
@@ -904,8 +903,10 @@ impl TableSample {
     ) -> std::collections::HashSet<usize> {
         let mut keys = std::collections::HashSet::new();
         let matched_rows = self.evaluate(predicates);
-        let parts: Vec<&str> = join_col.split('.').collect();
-        let col_name = if parts.len() == 2 { parts[1] } else { join_col };
+        let col_name = join_col
+            .rsplit_once('.')
+            .map(|(_, c)| c)
+            .unwrap_or(join_col);
         if let Some(ids) = self.id_columns.get(col_name) {
             for row_idx in matched_rows {
                 if let Some(Some(id_val)) = ids.get(row_idx) {

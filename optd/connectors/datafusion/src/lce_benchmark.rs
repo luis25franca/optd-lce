@@ -432,19 +432,21 @@ fn new_session(memory_limit_mb: usize) -> Result<SessionContext, Box<dyn Error>>
 fn score_query_recorder(
     reference: Option<&ReferenceSubplans>,
     recorder: Option<EstimateRecorder>,
+    query_ctx: Option<optd_core::QueryContext>,
     query_name: &str,
     summary: &mut StrategySummary,
 ) {
-    if let (Some(ref_subplans), Some(rec)) = (reference, recorder)
+    if let (Some(ref_subplans), Some(rec), Some(ctx)) = (reference, recorder, query_ctx)
         && let Some(refs) = ref_subplans.per_query.get(query_name)
     {
-        let recorded = rec
+        let raw = rec
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if recorded.is_empty() {
+        if raw.is_empty() {
             return;
         }
+        let recorded = optd_core::lce::materialize_recorded_estimates(&ctx, &raw);
         let (qerrs, by_sig) = score_recorded_estimates(refs, &recorded);
         summary.covered_subplans += qerrs.len();
         summary.q_errors.extend(qerrs);
@@ -484,7 +486,8 @@ async fn evaluate_queries<F>(
         runner.set_estimate_recorder(None);
 
         if record_summary {
-            score_query_recorder(reference, recorder, &q.name, summary);
+            let query_ctx = runner.take_last_query_context();
+            score_query_recorder(reference, recorder, query_ctx, &q.name, summary);
         }
 
         match result {
@@ -944,12 +947,13 @@ pub async fn run_lce_benchmark(
                                 registered_tables.clone(),
                                 Arc::clone(&sample_meta.sample_context),
                                 sample_meta.column_stats.clone(),
-                                100_000,
+                                crate::telemetry::DEFAULT_RESERVOIR_CAPACITY.max(train_data.len()),
                                 10,
                             )
                             .with_table_row_counts(sample_meta.table_row_counts.clone())
                             .with_constraints(dataset_pks.clone(), dataset_fks.clone())
-                            .with_table_name_resolver(resolver.clone());
+                            .with_table_name_resolver(resolver.clone())
+                            .with_fallback_unseen(Some(false));
                             let t0 = Instant::now();
                             match trainer.train_on_telemetry(
                                 &train_data,
@@ -1002,15 +1006,34 @@ pub async fn run_lce_benchmark(
                                 &mut summary,
                                 |_, q, exec, _| {
                                     if online {
-                                        let _ = trainer.ingest_plan_and_maybe_retrain(
+                                        match trainer.ingest_plan_and_maybe_retrain(
                                             &exec.physical_plan,
                                             &q.name,
                                             exec.row_count,
                                             online_epochs,
                                             lr,
                                             batch_size,
-                                        );
-                                        rt.set_estimator(trainer.estimator.clone());
+                                        ) {
+                                            Ok(Some(m)) => {
+                                                eprintln!(
+                                                    "[{}] online retrained after {} (q50={:.2} q95={:.2} qmax={:.2})",
+                                                    strategy.label(),
+                                                    q.name,
+                                                    m.q50,
+                                                    m.q95,
+                                                    m.qmax
+                                                );
+                                                rt.set_estimator(trainer.estimator.clone());
+                                            }
+                                            Ok(None) => {}
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "[{}] online retrain FAILED on {}: {e}",
+                                                    strategy.label(),
+                                                    q.name
+                                                );
+                                            }
+                                        }
                                     }
                                 },
                             )
@@ -1424,7 +1447,7 @@ pub async fn train_and_save_dataset_models(
                 registered_tables.clone(),
                 Arc::clone(&sample_meta.sample_context),
                 sample_meta.column_stats.clone(),
-                100_000,
+                crate::telemetry::DEFAULT_RESERVOIR_CAPACITY.max(train_data.len()),
                 10,
             )
             .with_table_row_counts(sample_meta.table_row_counts.clone())
@@ -1934,11 +1957,21 @@ mod tests {
             },
         );
         let (sig, _) = canonical_resolved_signature(&["orders".into()], &[], &[]);
+        let mut ctx = optd_core::QueryContext::new();
+        let col =
+            optd_core::ColumnData::new("o_orderkey", datafusion::arrow::datatypes::DataType::Int64)
+                .add(&mut ctx);
+        let scan = optd_core::OperatorData::Scan(optd_core::Scan {
+            execution: optd_core::Execution::Logical,
+            table: optd_core::TableRef::bare("orders"),
+            columns: vec![col],
+        })
+        .add(&mut ctx);
         let rec: EstimateRecorder = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        rec.lock().unwrap().insert(sig.clone(), 400.0);
+        rec.lock().unwrap().insert(scan, 400.0);
 
         let mut summary = StrategySummary::default();
-        score_query_recorder(Some(&refs), Some(rec), "oom_q", &mut summary);
+        score_query_recorder(Some(&refs), Some(rec), Some(ctx), "oom_q", &mut summary);
         assert_eq!(summary.covered_subplans, 1);
         assert_eq!(summary.q_errors.len(), 1);
         assert!((summary.q_errors[0] - 4.0).abs() < 1e-6);

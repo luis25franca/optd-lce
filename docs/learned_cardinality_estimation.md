@@ -181,23 +181,39 @@ log-cardinality space with AdamW:
 1. **Unbiased reservoir sampling (`populate_sample_context_from_session`):** Streams each
    registered DataFusion table via `session.table(name)` using deterministic Algorithm R
    reservoir sampling (default 1,000 rows), computing exact `table_row_counts`, global
-   numeric `column_stats` (`min_value`, `max_value`, `continuous`, distinct count), and
-   `SampleContext` bitmaps.
+   numeric `column_stats` (`min_value`, `max_value`, `continuous`, distinct count, including
+   `Date32` stored as integer day numbers), and `SampleContext` bitmaps. Tables in the default
+   catalog/schema stay bare (`orders`); non-default schemas/catalogs use qualified names
+   (`s2.items`, `cat.s2.items`) consistently across `TableNameResolver`, `SampleContext`,
+   featurizers, and `LceFeatureExtractor` (splitting column qualifiers with `rsplit_once('.')`).
 2. **Physical plan telemetry (`collect_raw_query_telemetry`):** Traverses executed DataFusion
    56 physical plans (`DataSourceExec`, `FilterExec`, `HashJoinExec`, `NestedLoopJoinExec`,
    `CrossJoinExec`, `ProjectionExec`), disambiguating self-join children with `<table>_{k}`
    to match `LceFeatureExtractor`, and emitting `(tables, joins, predicates, actual_rows)` for
    SPJ inner-join subtrees while excluding non-inner joins, limit/`fetch` ancestors (subtrees
-   under a limit/`fetch` are discarded because their row counts are truncated), empty build-side
-   probe subtrees, and `AggregateExec` (valid child subtrees underneath `AggregateExec` and
-   non-inner joins are still collected).
+   under a limit/`fetch` are discarded because their row counts are truncated), join probe sides
+   that may not have been fully read (empty build side or missing/`0` probe rows, e.g. all-NULL
+   build keys), `HashJoinExec` in `PartitionMode::Partitioned`, lossy/narrowing casts (only
+   widening casts and `CAST('YYYY-MM-DD' AS DATE)` -> `Date32` day numbers are stripped), and
+   `AggregateExec` / any unrecognized physical operators (default-deny, covering
+   `SortMergeJoinExec`, `UnionExec`, and future operators). Valid child subtrees underneath
+   `AggregateExec` and non-inner joins are still collected.
 3. **Training (`OnlineLceTrainer`):** Maintains a bounded Algorithm R reservoir
-   (`raw_reservoir`, capped at `capacity`), builds a cold-start MSCN
-   (`sample_bitmap = true`, `feat_onlyseen_preds = false`, `sample_bitmap_num = 16`,
-   `query_mask_p = 0.20`) or JGMP (`jgmp_bitmap_size = 16`, exact `table_row_counts`,
-   catalog PK/FK constraints) model from `ReservoirReplayBuffer` using pure in-memory
-   featurizer construction, runs periodic retraining on the bounded reservoir snapshot, and
-   installs the trained estimator in `optd_core::lce::lce_global_state()`.
+   (`raw_reservoir`, capped at `DEFAULT_RESERVOIR_CAPACITY = 1_000` by default), builds a
+   cold-start MSCN (`sample_bitmap = true`, `feat_onlyseen_preds = false`,
+   `sample_bitmap_num = 16`, `query_mask_p = 0.20`) or JGMP (`jgmp_bitmap_size = 16`, exact
+   `table_row_counts`, catalog PK/FK constraints, `UNKNOWN_ID` dropout `p = 0.05`) model from
+   `ReservoirReplayBuffer` using pure in-memory featurizer construction, seeds initial training
+   telemetry into `raw_reservoir` (tracking online retrain cadence independently via
+   `online_queries_ingested`), runs periodic retraining on the bounded reservoir snapshot, and
+   installs the trained estimator in `optd_core::lce::lce_global_state()`. Continuing from an
+   existing model's weights is opt-in (`with_continue_from_weights(true)`). By default,
+   `OnlineLceTrainer` preserves `fallback_unseen = true` outside `lce-benchmark` (which opts
+   out explicitly via `with_fallback_unseen(Some(false))`). JGMP tracks actually trained tables
+   and joins (`trained_tables` / `trained_joins`) rather than merely registered vocabulary.
+   During benchmark planning, `EstimateRecorder` records only raw `(Operator, f64)` pairs and
+   materializes canonical signatures via `materialize_recorded_estimates` after planning timers
+   stop.
 
 ### Offline QueryRep Training
 
@@ -285,6 +301,11 @@ Flags (available when feature `lce` is enabled):
 - `--lce-online-model <mscn|jgmp>`: Choose the model family (default: `mscn`).
 - `--lce-retrain-interval <N>`: Retrain every `N` executed queries (default: `5`).
 - `--lce-epochs <N>`: Epochs per retrain cycle (default: `50`).
+- `--lce-reservoir-capacity <N>`: Maximum queries retained in the online replay reservoir
+  (default: `1000`).
+- `--lce-continue-from-model`: Opt in to continuing fine-tuning from loaded `--lce-model`
+  weights during `--lce-online` retraining (default: `false`; without this flag, the first
+  retrain builds a fresh model from the online reservoir).
 - `--lce-save-model <PATH>`: Persist the latest checkpoint after each retrain cycle and on
   exit.
 
@@ -409,9 +430,11 @@ Observations:
   `joblight_train` covers only 6 of JOB's 21 tables (the remaining 15 are pre-registered in
   `extra_tables`, so `unseen_tables = 0`), ~49% of JOB join lookups still hit `UNKNOWN_ID`
   and untrained table projections, keeping out-of-distribution `Q90`/`Q95` worse than V1.
-- **Single-repeat note:** These updated tables reflect `--repeat 1` (not the earlier 3-repeat
-  medians), so individual strategy timings and `v1_default` timeouts (`29b`, `29c` in CV)
-  carry single-run variance.
+- **Single-repeat note:** These updated tables reflect `--repeat 1` from before Q-error
+  signature materialization was moved outside `opt_time` (not the 3-repeat medians), so
+  individual strategy timings (especially `v1_default`) and timeouts (`29b`, `29c` in CV)
+  carry both single-run variance and live recording overhead. A `--repeat 3` rerun comparing
+  planning time over the `common_ok` subset is pending.
 
 ## Verification
 
@@ -445,3 +468,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 - **Online `FlowLoss`:** `FlowLoss` is implemented for offline QueryRep training and replay
   entries with attached `FlowGraph`s, but `build_query_experience_from_raw_telemetry` in
   `telemetry.rs` does not yet construct a `FlowGraph` from DataFusion execution telemetry.
+- **CLI PK/FK constraints:** `optd-cli` currently wires primary/foreign keys only for `--job`
+  and `--tpch`, and `OptdRunner::configured_key_constraints()` returns `None` for persistent
+  catalogs. Other schemas without explicit `OptdRunner::with_table_constraints(...)` receive
+  neutral JGMP join edges.
+- **Unsupported physical operators in telemetry:** Unrecognized operators (e.g.,
+  `SortMergeJoinExec`, `UnionExec`) and `HashJoinExec` in `PartitionMode::Partitioned` are
+  marked unsupported by default to prevent wrong labels; optd's default physical plans use
+  `PartitionMode::CollectLeft`.

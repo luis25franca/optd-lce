@@ -87,6 +87,12 @@ pub struct JgmpFeaturizer {
     /// Dynamically registered foreign-key relationships (`"fk_table.fk_col" -> (pk_table, pk_col)`, lowercase).
     #[serde(default)]
     pub foreign_keys: HashMap<String, (String, String)>,
+    /// Tables actually observed in training queries (distinct from merely registered schema tables).
+    #[serde(default)]
+    pub trained_tables: HashSet<String>,
+    /// Canonical join conditions actually observed in training queries.
+    #[serde(default)]
+    pub trained_joins: HashSet<String>,
     #[serde(skip)]
     pub sample_ctx: Option<Arc<SampleContext>>,
     #[serde(skip)]
@@ -132,6 +138,8 @@ impl JgmpFeaturizer {
             table_row_counts,
             primary_keys: HashMap::new(),
             foreign_keys: HashMap::new(),
+            trained_tables: HashSet::new(),
+            trained_joins: HashSet::new(),
             sample_ctx,
             node_feature_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
@@ -152,6 +160,8 @@ impl JgmpFeaturizer {
             table_row_counts: HashMap::new(),
             primary_keys: HashMap::new(),
             foreign_keys: HashMap::new(),
+            trained_tables: HashSet::new(),
+            trained_joins: HashSet::new(),
             sample_ctx: None,
             node_feature_cache: Arc::new(std::sync::RwLock::new(HashMap::new())),
         }
@@ -178,20 +188,36 @@ impl JgmpFeaturizer {
         self.id_to_join.len().max(1)
     }
 
-    /// Count how many table references and join conditions in a subplan are absent
-    /// from the featurizer's registered vocabulary.
+    /// Record tables and canonical join conditions actually observed during training.
+    pub fn record_trained_features(&mut self, tables: &[String], joins: &[String]) {
+        for alias in tables {
+            let table_name = self.resolve_alias(alias).to_lowercase();
+            if self.table_to_id.contains_key(&table_name) {
+                self.trained_tables.insert(table_name);
+            }
+        }
+        for join_str in joins {
+            let canon = self.canonicalize_join(join_str);
+            if self.join_to_id.contains_key(&canon) {
+                self.trained_joins.insert(canon);
+            }
+        }
+    }
+
+    /// Count how many table references and join conditions in a subplan were never
+    /// seen during training (registered-only schema tables count as unseen).
     pub fn count_unseen(&self, tables: &[String], joins: &[String]) -> (u64, u64) {
         let mut unseen_tables = 0u64;
         for alias in tables {
-            let table_name = self.resolve_alias(alias);
-            if !self.table_to_id.contains_key(table_name) {
+            let table_name = self.resolve_alias(alias).to_lowercase();
+            if !self.trained_tables.contains(&table_name) {
                 unseen_tables += 1;
             }
         }
         let mut unseen_joins = 0u64;
         for join_str in joins {
             let canon = self.canonicalize_join(join_str);
-            if !self.join_to_id.contains_key(&canon) {
+            if !self.trained_joins.contains(&canon) {
                 unseen_joins += 1;
             }
         }
@@ -299,9 +325,9 @@ impl JgmpFeaturizer {
         if parts.len() == 2 {
             let resolve_col = |col: &str| -> String {
                 let col_clean = col.replace(' ', "");
-                let mut splits = col_clean.splitn(2, '.');
-                let alias = splits.next().unwrap_or("");
-                let c = splits.next().unwrap_or("");
+                let (alias, c) = col_clean
+                    .rsplit_once('.')
+                    .unwrap_or((col_clean.as_str(), ""));
                 let real_table = self.resolve_alias(alias);
                 if c.is_empty() {
                     real_table.to_string()
@@ -372,19 +398,23 @@ impl JgmpFeaturizer {
         predicates
             .iter()
             .filter(|p| {
-                let parts: Vec<&str> = p.column.split('.').collect();
-                if parts.len() >= 2 {
-                    if parts[0] == alias {
+                let owner_opt = if p.operator.eq_ignore_ascii_case("or") {
+                    Some(p.column.as_str())
+                } else {
+                    p.column.rsplit_once('.').map(|(tbl, _)| tbl)
+                };
+                if let Some(owner) = owner_opt {
+                    if owner == alias {
                         true
-                    } else if table_alias_set.contains(parts[0]) {
+                    } else if table_alias_set.contains(owner) {
                         false
                     } else {
-                        self.resolve_alias(parts[0]) == table_name
+                        self.resolve_alias(owner) == table_name
                     }
                 } else if tables.len() == 1 {
                     true
                 } else {
-                    let col = parts[0];
+                    let col = p.column.as_str();
                     crate::benchmarks::is_tpch_column_for_table(table_name, col)
                         || col == alias
                         || col == table_name
@@ -1063,8 +1093,8 @@ pub(crate) fn parse_join_endpoints(join_clause: &str) -> Option<(String, String,
     let left = parts[0].trim();
     let right = parts[1].trim();
 
-    let (left_alias, left_col) = left.split_once('.')?;
-    let (right_alias, right_col) = right.split_once('.')?;
+    let (left_alias, left_col) = left.rsplit_once('.')?;
+    let (right_alias, right_col) = right.rsplit_once('.')?;
 
     Some((
         left_alias.trim().to_string(),
@@ -1144,6 +1174,7 @@ pub fn extract_jgmp_samples(
                         .map(|(_, _, e)| e.join_condition.clone())
                         .collect();
 
+                    featurizer.record_trained_features(key.aliases(), &joins);
                     let graph =
                         featurizer.featurize_query(key.aliases(), &predicates, &joins, target);
                     all_graphs.push(graph);
@@ -1266,6 +1297,14 @@ mod tests {
         assert_eq!(g.nodes[1].table_id, 1);
         assert!(g.edges.iter().all(|e| e.join_id == UNKNOWN_ID));
 
+        // Registered-but-untrained table still counts as unseen until trained on.
+        let (ut_pre, uj_pre) = feat.count_unseen(
+            &["unseen_tbl".to_string(), "orders".to_string()],
+            &["unseen_tbl.x = orders.x".to_string()],
+        );
+        assert_eq!((ut_pre, uj_pre), (2, 1));
+
+        feat.record_trained_features(&["orders".to_string()], &[]);
         let (ut, uj) = feat.count_unseen(
             &["unseen_tbl".to_string(), "orders".to_string()],
             &["unseen_tbl.x = orders.x".to_string()],

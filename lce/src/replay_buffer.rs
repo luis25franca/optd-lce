@@ -98,7 +98,7 @@ impl QueryExperience {
 /// using Algorithm R (Reservoir Sampling).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReservoirReplayBuffer {
-    /// Maximum number of queries retained in the buffer (default: 100,000).
+    /// Maximum number of queries retained in the buffer (default: 1,000).
     pub capacity: usize,
     /// Retrain interval X (triggers every X queries).
     pub retrain_interval: usize,
@@ -109,8 +109,8 @@ pub struct ReservoirReplayBuffer {
 }
 
 impl ReservoirReplayBuffer {
-    /// Default capacity recommended for production (100,000 queries).
-    pub const DEFAULT_CAPACITY: usize = 100_000;
+    /// Default capacity (1,000 queries).
+    pub const DEFAULT_CAPACITY: usize = 1_000;
 
     /// Create a new reservoir replay buffer with custom capacity and retrain interval X.
     pub fn new(capacity: usize, retrain_interval: usize) -> Self {

@@ -103,6 +103,16 @@ struct Args {
     #[arg(long, default_value_t = 50)]
     lce_epochs: usize,
 
+    /// Maximum number of queries retained in the online replay reservoir.
+    #[cfg(feature = "lce")]
+    #[arg(long, default_value_t = optd_datafusion::telemetry::DEFAULT_RESERVOIR_CAPACITY)]
+    lce_reservoir_capacity: usize,
+
+    /// Continue fine-tuning from the loaded `--lce-model` weights when `--lce-online` is enabled.
+    #[cfg(feature = "lce")]
+    #[arg(long, default_value_t = false, requires = "lce_online")]
+    lce_continue_from_model: bool,
+
     /// Save the online-trained LCE checkpoint to this path after retraining and on exit.
     #[cfg(feature = "lce")]
     #[arg(long, value_name = "PATH", requires = "lce_online")]
@@ -120,6 +130,9 @@ enum LceOnlineModel {
 struct InteractiveOnlineLce {
     kind: optd_datafusion::telemetry::LceModelKind,
     retrain_interval: usize,
+    reservoir_capacity: usize,
+    continue_from_model: bool,
+    initial_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
     trainer: Option<optd_datafusion::telemetry::OnlineLceTrainer>,
     known_tables: Vec<String>,
     epochs: usize,
@@ -134,12 +147,18 @@ impl InteractiveOnlineLce {
     fn new(
         kind: optd_datafusion::telemetry::LceModelKind,
         retrain_interval: usize,
+        reservoir_capacity: usize,
+        continue_from_model: bool,
+        initial_estimator: Option<Arc<lce::estimator::CardinalityEstimator>>,
         epochs: usize,
         save_path: Option<PathBuf>,
     ) -> Self {
         Self {
             kind,
             retrain_interval: retrain_interval.max(1),
+            reservoir_capacity: reservoir_capacity.max(1),
+            continue_from_model,
+            initial_estimator,
             trainer: None,
             known_tables: Vec::new(),
             epochs: epochs.max(1),
@@ -156,6 +175,9 @@ impl InteractiveOnlineLce {
         runner: &OptdRunner,
     ) -> Result<(), Box<dyn Error>> {
         let mut tables: Vec<String> = Vec::new();
+        let session_cfg = session.copied_config();
+        let default_catalog = session_cfg.options().catalog.default_catalog.clone();
+        let default_schema = session_cfg.options().catalog.default_schema.clone();
         for cat_name in session.catalog_names() {
             let Some(catalog) = session.catalog(&cat_name) else {
                 continue;
@@ -165,7 +187,15 @@ impl InteractiveOnlineLce {
                     continue;
                 }
                 if let Some(schema) = catalog.schema(&schema_name) {
-                    tables.extend(schema.table_names());
+                    for table_name in schema.table_names() {
+                        tables.push(optd_datafusion::telemetry::canonical_table_name(
+                            &default_catalog,
+                            &default_schema,
+                            &cat_name,
+                            &schema_name,
+                            &table_name,
+                        ));
+                    }
                 }
             }
         }
@@ -186,11 +216,17 @@ impl InteractiveOnlineLce {
             tables.clone(),
             meta.sample_context,
             meta.column_stats,
-            100_000,
+            self.reservoir_capacity,
             self.retrain_interval,
         )
         .with_table_row_counts(meta.table_row_counts)
         .with_table_name_resolver(resolver);
+        if self.continue_from_model {
+            trainer = trainer.with_continue_from_weights(true);
+            if let Some(ref est) = self.initial_estimator {
+                trainer = trainer.with_estimator(Arc::clone(est));
+            }
+        }
         if let Some(constraints) = runner.configured_key_constraints()
             && !constraints.is_empty()
         {
@@ -368,10 +404,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(feature = "lce")]
     let mut online_lce = {
         if let Some(ref model_path) = args.lce_model {
-            let est = lce::estimator::CardinalityEstimator::load_checkpoint(model_path)?;
-            optd_core::lce::lce_global_state().set_estimator(Some(est));
+            let est = Arc::new(lce::estimator::CardinalityEstimator::load_checkpoint(
+                model_path,
+            )?);
+            optd_core::lce::lce_global_state().set_shared_estimator(Some(Arc::clone(&est)));
             optd_core::lce::set_use_lce(true);
             eprintln!("[lce] loaded checkpoint from {}", model_path.display());
+            if args.lce_online && !args.lce_continue_from_model {
+                eprintln!(
+                    "[lce-online] note: --lce-continue-from-model is not set; retraining will build a fresh model from online telemetry"
+                );
+            }
         } else if optd_core::is_lce_active() {
             eprintln!("[lce] loaded startup checkpoint from OPTD_LCE_MODEL_PATH");
         }
@@ -381,9 +424,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 LceOnlineModel::Mscn => optd_datafusion::telemetry::LceModelKind::MscnSampleBm,
                 LceOnlineModel::Jgmp => optd_datafusion::telemetry::LceModelKind::Jgmp,
             };
+            let initial_est = if args.lce_continue_from_model {
+                optd_core::lce::lce_global_state().estimator()
+            } else {
+                None
+            };
             let mut online = InteractiveOnlineLce::new(
                 kind,
                 args.lce_retrain_interval,
+                args.lce_reservoir_capacity,
+                args.lce_continue_from_model,
+                initial_est,
                 args.lce_epochs,
                 args.lce_save_model.clone(),
             );

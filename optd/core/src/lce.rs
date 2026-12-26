@@ -17,7 +17,7 @@ use crate::{
 };
 use lce::estimator::{BitmapType, CardinalityEstimator, SubplanQuery};
 use lce::featurizer::{Predicate, PredicateValue};
-use lce::replay_buffer::{QueryExperience, ReservoirReplayBuffer};
+use lce::replay_buffer::ReservoirReplayBuffer;
 
 // 0 = unset (read `OPTD_USE_LCE` once, default enabled), 1 = disabled, 2 = enabled.
 static USE_LCE_STATE: AtomicU8 = AtomicU8::new(0);
@@ -46,8 +46,12 @@ static LCE_PASSTHROUGHS: AtomicU64 = AtomicU64::new(0);
 static V1_LIGHT_MODE: AtomicBool = AtomicBool::new(false);
 static V1_LIGHT_CACHE: OnceLock<RwLock<std::collections::HashMap<String, f64>>> = OnceLock::new();
 
-/// Shared map recording the optimizer's actual cardinality estimate per canonical subplan signature.
-pub type EstimateRecorder = Arc<Mutex<std::collections::HashMap<String, f64>>>;
+/// Shared map recording the optimizer's raw cardinality estimate per IR `Operator` handle.
+///
+/// Storing only `(Operator, f64)` during planning avoids feature extraction and signature
+/// construction on the timed optimization path; call [`materialize_recorded_estimates`]
+/// after planning completes.
+pub type EstimateRecorder = Arc<Mutex<std::collections::HashMap<Operator, f64>>>;
 
 /// Isolated, per-context LCE runtime holding the active estimator, `v1_light` control state,
 /// instrumentation counters, and optional estimate recorder.
@@ -271,7 +275,14 @@ pub fn canonical_resolved_signature(
         let mut local_preds: std::collections::HashMap<&str, Vec<String>> =
             std::collections::HashMap::new();
         for p in predicates {
-            if let Some((tbl, col)) = p.column.split_once('.') {
+            if p.operator.eq_ignore_ascii_case("or") {
+                let mut vals = p.value.flatten();
+                vals.sort();
+                local_preds
+                    .entry(p.column.as_str())
+                    .or_default()
+                    .push(format!(":{}:{}", p.operator.to_lowercase(), vals.join(",")));
+            } else if let Some((tbl, col)) = p.column.rsplit_once('.') {
                 let mut vals = p.value.flatten();
                 vals.sort();
                 local_preds.entry(tbl).or_default().push(format!(
@@ -287,7 +298,7 @@ pub fn canonical_resolved_signature(
         for j in joins {
             if let Some((l, r)) = j.split_once('=') {
                 for side in [l.trim(), r.trim()] {
-                    if let Some((tbl, col)) = side.split_once('.') {
+                    if let Some((tbl, col)) = side.rsplit_once('.') {
                         incident_cols
                             .entry(tbl)
                             .or_default()
@@ -338,7 +349,7 @@ pub fn canonical_resolved_signature(
     let remap_table =
         |t: &str| -> String { rename_map.get(t).cloned().unwrap_or_else(|| t.to_string()) };
     let remap_col = |col: &str| -> String {
-        if let Some((tbl, name)) = col.split_once('.') {
+        if let Some((tbl, name)) = col.rsplit_once('.') {
             format!("{}.{name}", remap_table(tbl))
         } else {
             col.to_string()
@@ -367,7 +378,11 @@ pub fn canonical_resolved_signature(
     let resolved_preds: Vec<Predicate> = predicates
         .iter()
         .map(|p| Predicate {
-            column: remap_col(&p.column),
+            column: if p.operator.eq_ignore_ascii_case("or") {
+                remap_table(&p.column)
+            } else {
+                remap_col(&p.column)
+            },
             operator: p.operator.clone(),
             value: p.value.clone(),
         })
@@ -385,30 +400,40 @@ fn active_recorder(analyses: &AnalysisContext) -> Option<EstimateRecorder> {
     analyses.lce_runtime().and_then(|rt| rt.estimate_recorder())
 }
 
-fn record_estimate_with_features(analyses: &AnalysisContext, features: &LceFeatures, rows: f64) {
+/// Records a raw `(Operator, rows)` estimate when an `estimate_recorder` is attached.
+///
+/// Performs no feature extraction or signature allocation so timed planning overhead stays minimal.
+#[inline]
+pub fn record_raw_estimate(analyses: &AnalysisContext, op: Operator, rows: f64) {
     if let Some(recorder) = active_recorder(analyses)
-        && !features.unsupported
-        && !features.tables.is_empty()
+        && let Ok(mut guard) = recorder.lock()
     {
-        let (sig, _) =
-            canonical_resolved_signature(&features.tables, &features.joins, &features.predicates);
-        if let Ok(mut guard) = recorder.lock() {
-            guard.insert(sig, rows.max(1.0));
-        }
+        guard.insert(op, rows.max(1.0));
     }
 }
 
-/// Records a V1 cardinality estimate when an `estimate_recorder` is attached to `analyses`.
-pub fn record_v1_estimate_if_recording(
+/// Converts raw `(Operator, rows)` estimates recorded during planning into canonical
+/// subplan signatures suitable for Q-error scoring.
+///
+/// Call this **after** planning timers stop so feature extraction and sorting are excluded
+/// from measured optimization latency.
+pub fn materialize_recorded_estimates(
     ctx: &QueryContext,
-    analyses: &AnalysisContext,
-    op: Operator,
-    rows: f64,
-) {
-    if active_recorder(analyses).is_some() {
+    raw: &std::collections::HashMap<Operator, f64>,
+) -> std::collections::HashMap<String, f64> {
+    let mut out = std::collections::HashMap::with_capacity(raw.len());
+    for (&op, &rows) in raw {
         let features = LceFeatureExtractor::extract(op, ctx);
-        record_estimate_with_features(analyses, &features, rows);
+        if !features.unsupported && !features.tables.is_empty() {
+            let (sig, _) = canonical_resolved_signature(
+                &features.tables,
+                &features.joins,
+                &features.predicates,
+            );
+            out.insert(sig, rows.max(1.0));
+        }
     }
+    out
 }
 
 /// Snapshot of LCE estimation lookup counters.
@@ -547,10 +572,14 @@ fn join_qual_col(prefix: &str, name: &str) -> String {
 }
 
 impl<'a> AliasResolution<'a> {
-    fn alloc_instance(&mut self, base_table: &'a str) -> u16 {
-        if !self.instances.iter().any(|s| s.as_ref() == base_table) {
+    fn alloc_instance(&mut self, base_table: Cow<'a, str>) -> u16 {
+        if !self
+            .instances
+            .iter()
+            .any(|s| s.as_ref() == base_table.as_ref())
+        {
             let id = self.instances.len() as u16;
-            self.instances.push(Cow::Borrowed(base_table));
+            self.instances.push(base_table);
             return id;
         }
         self.has_self_join = true;
@@ -659,7 +688,8 @@ impl LceFeatureExtractor {
     ) -> Option<u16> {
         match op.get(ctx) {
             OperatorData::Scan(scan) => {
-                let inst_id = aliases.alloc_instance(scan.table.table());
+                let table_name = format_table_ref_for_lce(&scan.table);
+                let inst_id = aliases.alloc_instance(table_name);
                 aliases.scans.push((op, inst_id));
                 if let Some(alias) = active_alias {
                     aliases.record_alias(alias, inst_id);
@@ -766,7 +796,7 @@ impl LceFeatureExtractor {
                     } else {
                         target_col = Some(col);
                     }
-                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                    if let Some(val) = Self::scalar_to_predicate_value(lit.as_ref()) {
                         values.push(val);
                     } else {
                         return None;
@@ -810,8 +840,8 @@ impl LceFeatureExtractor {
             for p in branch_feats.predicates {
                 let tbl = p
                     .column
-                    .split('.')
-                    .next()
+                    .rsplit_once('.')
+                    .map(|(t, _)| t)
                     .unwrap_or(p.column.as_str())
                     .to_string();
                 match &owner {
@@ -970,7 +1000,7 @@ impl LceFeatureExtractor {
 
                 if let (Some(col), Some(lit)) = (col_opt, lit_opt) {
                     let col_name = aliases.resolve_column(col, ctx, single_inst);
-                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                    if let Some(val) = Self::scalar_to_predicate_value(lit.as_ref()) {
                         features.predicates.push(Predicate {
                             column: col_name,
                             operator: op_str.to_string(),
@@ -999,7 +1029,7 @@ impl LceFeatureExtractor {
                         (false, true) => "ilike",
                         (true, true) => "not_ilike",
                     };
-                    if let Some(val) = Self::scalar_to_predicate_value(lit) {
+                    if let Some(val) = Self::scalar_to_predicate_value(lit.as_ref()) {
                         features.predicates.push(Predicate {
                             column: col_name,
                             operator: op_str.to_string(),
@@ -1067,15 +1097,38 @@ impl LceFeatureExtractor {
     fn unwrap_column_ref(expr: Expr, ctx: &QueryContext) -> Option<Column> {
         match expr.get(ctx) {
             ExprData::ColumnRef(col) => Some(*col),
-            ExprData::Cast { expr: inner, .. } => Self::unwrap_column_ref(*inner, ctx),
+            ExprData::Cast { expr: inner, ty } => {
+                let col = Self::unwrap_column_ref(*inner, ctx)?;
+                let from_ty = Self::expr_data_type(*inner, ctx)?;
+                is_widening_cast(&from_ty, ty).then_some(col)
+            }
             _ => None,
         }
     }
 
-    fn unwrap_literal(expr: Expr, ctx: &QueryContext) -> Option<&ScalarValue> {
+    fn unwrap_literal(expr: Expr, ctx: &QueryContext) -> Option<Cow<'_, ScalarValue>> {
         match expr.get(ctx) {
-            ExprData::Literal(lit) => Some(lit),
-            ExprData::Cast { expr: inner, .. } => Self::unwrap_literal(*inner, ctx),
+            ExprData::Literal(lit) => Some(Cow::Borrowed(lit)),
+            ExprData::Cast { expr: inner, ty } => {
+                let inner_val = Self::unwrap_literal(*inner, ctx)?;
+                if let (ScalarValue::Utf8(s), arrow_schema::DataType::Date32) =
+                    (inner_val.as_ref(), ty)
+                {
+                    return parse_iso_date_to_days(s)
+                        .map(|days| Cow::Owned(ScalarValue::Date32(days)));
+                }
+                let from_ty = scalar_data_type(inner_val.as_ref())?;
+                is_widening_cast(&from_ty, ty).then_some(inner_val)
+            }
+            _ => None,
+        }
+    }
+
+    fn expr_data_type(expr: Expr, ctx: &QueryContext) -> Option<arrow_schema::DataType> {
+        match expr.get(ctx) {
+            ExprData::ColumnRef(col) => Some(col.get(ctx).ty.clone()),
+            ExprData::Literal(lit) => scalar_data_type(lit),
+            ExprData::Cast { ty, .. } => Some(ty.clone()),
             _ => None,
         }
     }
@@ -1094,6 +1147,106 @@ impl LceFeatureExtractor {
             ScalarValue::Boolean(b) => Some(PredicateValue::Int(if *b { 1 } else { 0 })),
             _ => None,
         }
+    }
+}
+
+/// Returns `true` when casting from `from` to `to` is guaranteed lossless (identity or widening).
+pub fn is_widening_cast(from: &arrow_schema::DataType, to: &arrow_schema::DataType) -> bool {
+    use arrow_schema::DataType as DT;
+    if from == to {
+        return true;
+    }
+    match (from, to) {
+        (DT::Int8, DT::Int16 | DT::Int32 | DT::Int64)
+        | (DT::Int16, DT::Int32 | DT::Int64)
+        | (DT::Int32, DT::Int64) => true,
+        (DT::UInt8, DT::UInt16 | DT::UInt32 | DT::UInt64)
+        | (DT::UInt16, DT::UInt32 | DT::UInt64)
+        | (DT::UInt32, DT::UInt64) => true,
+        (DT::UInt8, DT::Int16 | DT::Int32 | DT::Int64)
+        | (DT::UInt16, DT::Int32 | DT::Int64)
+        | (DT::UInt32, DT::Int64) => true,
+        (DT::Float32, DT::Float64) => true,
+        (DT::Int8 | DT::Int16 | DT::Int32 | DT::UInt8 | DT::UInt16 | DT::UInt32, DT::Float64) => {
+            true
+        }
+        (DT::Int8 | DT::Int16 | DT::UInt8 | DT::UInt16, DT::Float32) => true,
+        (DT::Utf8, DT::LargeUtf8 | DT::Utf8View) | (DT::LargeUtf8, DT::Utf8View) => true,
+        (DT::Decimal128(p1, s1), DT::Decimal128(p2, s2)) => s1 == s2 && p2 >= p1,
+        _ => false,
+    }
+}
+
+fn scalar_data_type(scalar: &ScalarValue) -> Option<arrow_schema::DataType> {
+    use arrow_schema::DataType as DT;
+    match scalar {
+        ScalarValue::Null(ty) => Some(ty.clone()),
+        ScalarValue::Boolean(_) => Some(DT::Boolean),
+        ScalarValue::Int32(_) => Some(DT::Int32),
+        ScalarValue::Int64(_) => Some(DT::Int64),
+        ScalarValue::Float64(_) => Some(DT::Float64),
+        ScalarValue::Decimal128 {
+            precision, scale, ..
+        } => Some(DT::Decimal128(*precision, *scale)),
+        ScalarValue::Date32(_) => Some(DT::Date32),
+        ScalarValue::Utf8(_) => Some(DT::Utf8),
+        _ => None,
+    }
+}
+
+/// Parses an ISO-8601 date (`YYYY-MM-DD`) into days since the UNIX epoch (1970-01-01).
+pub fn parse_iso_date_to_days(s: &str) -> Option<i32> {
+    let s = s.trim();
+    let mut parts = s.split('-');
+    let y: i32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+    let max_d = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if d > max_d {
+        return None;
+    }
+    let y = i64::from(y) - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    i32::try_from(days).ok()
+}
+
+fn format_table_ref_for_lce<'a>(table_ref: &'a crate::TableRef) -> Cow<'a, str> {
+    let table = table_ref.table();
+    let schema = table_ref
+        .schema()
+        .filter(|s| !s.eq_ignore_ascii_case("public"));
+    let catalog = table_ref
+        .catalog()
+        .filter(|c| !c.eq_ignore_ascii_case("datafusion"));
+    match (catalog, schema) {
+        (Some(cat), Some(sch)) => Cow::Owned(format!("{cat}.{sch}.{table}")),
+        (Some(cat), None) => Cow::Owned(format!(
+            "{cat}.{}.{table}",
+            table_ref.schema().unwrap_or("public")
+        )),
+        (None, Some(sch)) => Cow::Owned(format!("{sch}.{table}")),
+        (None, None) => Cow::Borrowed(table),
     }
 }
 
@@ -1173,7 +1326,7 @@ impl LceGlobalState {
         let capacity = std::env::var("OPTD_REPLAY_CAPACITY")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(100_000);
+            .unwrap_or(1_000);
         let retrain_interval = std::env::var("OPTD_RETRAIN_INTERVAL")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -1216,12 +1369,6 @@ impl LceGlobalState {
     pub fn set_shared_estimator(&self, estimator: Option<Arc<CardinalityEstimator>>) {
         HAS_ESTIMATOR.store(estimator.is_some(), Ordering::Relaxed);
         *self.estimator.write().unwrap() = estimator;
-    }
-
-    /// Records query observation experience for online learning.
-    pub fn record_experience(&self, experience: QueryExperience) -> bool {
-        let mut buffer = self.replay_buffer.lock().unwrap();
-        buffer.add_query(experience)
     }
 
     /// Loads an MSCN/JGMP model from disk and installs it as the active estimator.
@@ -1383,7 +1530,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
                 }
                 rows
             };
-            record_estimate_with_features(analyses, &features, clamped_rows);
+            record_raw_estimate(analyses, op, clamped_rows);
             let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
             return Ok(Arc::new(CardinalityProfile::unknown_for_columns(
                 clamped_rows,
@@ -1417,7 +1564,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
         if let Some(pred_rows) = pred_rows {
             record_hit();
             let clamped_rows = pred_rows.max(1.0);
-            record_estimate_with_features(analyses, &features, clamped_rows);
+            record_raw_estimate(analyses, op, clamped_rows);
             let output_columns = analyses.get::<AvailableColumns>(ctx, op)?;
             return Ok(Arc::new(CardinalityProfile::unknown_for_columns(
                 clamped_rows,
@@ -1428,7 +1575,7 @@ impl CachedAnalysis for LceCardinalityEstimation {
         record_fallback();
         // Fallback to V1 analytical estimates.
         let prof = CardinalityEstimationV1::get_shared(ctx, analyses, op)?;
-        record_estimate_with_features(analyses, &features, prof.rows.value);
+        record_raw_estimate(analyses, op, prof.rows.value);
         Ok(prof)
     }
 }
@@ -2307,14 +2454,14 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Recorder captures V1 estimate via record_v1_estimate_if_recording.
+        // 1. Recorder captures raw V1 estimate inside CardinalityEstimationV1::compute.
         let rec: EstimateRecorder = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let mut analyses = AnalysisContext::new(Arc::clone(&catalog) as Arc<dyn crate::Catalog>)
             .with_estimate_recorder(Some(Arc::clone(&rec)));
-        let v1_prof = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, scan).unwrap();
-        record_v1_estimate_if_recording(&ctx, &analyses, scan, v1_prof.rows.value);
+        let _v1_prof = CardinalityEstimationV1::get_shared(&ctx, &mut analyses, scan).unwrap();
         let (expected_sig, _) = canonical_resolved_signature(&["items".to_string()], &[], &[]);
-        assert_eq!(rec.lock().unwrap().get(&expected_sig).copied(), Some(250.0));
+        let materialized = materialize_recorded_estimates(&ctx, &rec.lock().unwrap());
+        assert_eq!(materialized.get(&expected_sig).copied(), Some(250.0));
 
         // 2. v1_light mode returns unknown_for_columns and caches across AnalysisContexts.
         clear_v1_light_cache();
@@ -2329,10 +2476,8 @@ mod tests {
         clear_v1_light_cache();
 
         assert_eq!(light_prof.rows.value, 250.0);
-        assert_eq!(
-            rec2.lock().unwrap().get(&expected_sig).copied(),
-            Some(250.0)
-        );
+        let materialized2 = materialize_recorded_estimates(&ctx, &rec2.lock().unwrap());
+        assert_eq!(materialized2.get(&expected_sig).copied(), Some(250.0));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use datafusion::arrow::array::{Array, Float64Array};
+use datafusion::arrow::array::{Array, Date32Array, Float64Array};
 use datafusion::arrow::compute::cast;
 use datafusion::arrow::datatypes::DataType as ArrowDataType;
 use datafusion::arrow::util::display::array_value_to_string;
@@ -26,7 +26,9 @@ use datafusion::physical_plan::aggregates::AggregateExec;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::joins::utils::JoinFilter;
-use datafusion::physical_plan::joins::{CrossJoinExec, HashJoinExec, NestedLoopJoinExec};
+use datafusion::physical_plan::joins::{
+    CrossJoinExec, HashJoinExec, NestedLoopJoinExec, PartitionMode,
+};
 use datafusion::physical_plan::limit::{GlobalLimitExec, LocalLimitExec};
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::repartition::RepartitionExec;
@@ -86,6 +88,31 @@ pub fn reset_unresolved_table_scans() {
     UNRESOLVED_TABLE_SCANS.store(0, Ordering::Relaxed);
 }
 
+/// Default maximum number of queries retained in the online retraining reservoir.
+pub const DEFAULT_RESERVOIR_CAPACITY: usize = 1_000;
+
+/// Formats a table name canonically relative to the session's default catalog and schema.
+///
+/// Tables in the default catalog and schema stay bare (`orders`), non-default schemas are
+/// schema-qualified (`s2.items`), and non-default catalogs are fully qualified (`cat.s2.items`).
+pub fn canonical_table_name(
+    default_catalog: &str,
+    default_schema: &str,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> String {
+    if catalog.eq_ignore_ascii_case(default_catalog) {
+        if schema.eq_ignore_ascii_case(default_schema) {
+            table.to_string()
+        } else {
+            format!("{schema}.{table}")
+        }
+    } else {
+        format!("{catalog}.{schema}.{table}")
+    }
+}
+
 /// Maps physical DataFusion scan sources back to registered catalog table names.
 ///
 /// Built from a `SessionContext`'s registered providers rather than guessing from file
@@ -127,6 +154,10 @@ impl TableNameResolver {
         let mut schema_ptrs: HashMap<usize, Option<String>> = HashMap::new();
         let mut batch_ptrs: HashMap<usize, Option<String>> = HashMap::new();
 
+        let session_cfg = session.copied_config();
+        let default_catalog = session_cfg.options().catalog.default_catalog.clone();
+        let default_schema = session_cfg.options().catalog.default_schema.clone();
+
         for cat_name in session.catalog_names() {
             let Some(catalog) = session.catalog(&cat_name) else {
                 continue;
@@ -142,23 +173,30 @@ impl TableNameResolver {
                     let Ok(Some(provider)) = schema.table(&table_name).await else {
                         continue;
                     };
+                    let qualified_name = canonical_table_name(
+                        &default_catalog,
+                        &default_schema,
+                        &cat_name,
+                        &schema_name,
+                        &table_name,
+                    );
                     if let Some(listing) =
                         provider.downcast_ref::<datafusion::datasource::listing::ListingTable>()
                     {
                         for url in listing.table_paths() {
                             let prefix = url.prefix().as_ref().trim_matches('/').to_string();
-                            path_prefixes.push((prefix, table_name.clone()));
+                            path_prefixes.push((prefix, qualified_name.clone()));
                         }
                     } else {
                         let ptr = Arc::as_ptr(&provider.schema()) as usize;
                         schema_ptrs
                             .entry(ptr)
                             .and_modify(|existing| {
-                                if existing.as_deref() != Some(table_name.as_str()) {
+                                if existing.as_deref() != Some(qualified_name.as_str()) {
                                     *existing = None;
                                 }
                             })
-                            .or_insert_with(|| Some(table_name.clone()));
+                            .or_insert_with(|| Some(qualified_name.clone()));
 
                         if let Some(mem) =
                             provider.downcast_ref::<datafusion::datasource::MemTable>()
@@ -169,11 +207,12 @@ impl TableNameResolver {
                                     batch_ptrs
                                         .entry(bptr)
                                         .and_modify(|existing| {
-                                            if existing.as_deref() != Some(table_name.as_str()) {
+                                            if existing.as_deref() != Some(qualified_name.as_str())
+                                            {
                                                 *existing = None;
                                             }
                                         })
-                                        .or_insert_with(|| Some(table_name.clone()));
+                                        .or_insert_with(|| Some(qualified_name.clone()));
                                     break;
                                 }
                             }
@@ -247,7 +286,8 @@ struct SubtreeState {
     /// (`AggregateExec`, `GlobalLimitExec`, `LocalLimitExec`, non-inner join, or unmodeled predicate).
     unsupported: bool,
     /// `true` when this subtree's output row count may not reflect its true cardinality
-    /// (under a limit/`fetch`, or an unread probe side of a hash join with an empty build side).
+    /// (under a limit/`fetch`, or a join probe side that may have been skipped due to an
+    /// empty build side or all-NULL build keys).
     incomplete: bool,
 }
 
@@ -345,7 +385,19 @@ pub async fn populate_sample_context_from_session(
                 if !is_num {
                     continue;
                 }
-                if let Ok(casted) = cast(batch.column(ci).as_ref(), &ArrowDataType::Float64)
+                if let Some(arr) = batch.column(ci).as_any().downcast_ref::<Date32Array>() {
+                    let mut bmin = col_min[ci];
+                    let mut bmax = col_max[ci];
+                    for row in 0..n {
+                        if !arr.is_null(row) {
+                            let v = arr.value(row) as f64;
+                            bmin = Some(bmin.map_or(v, |m| m.min(v)));
+                            bmax = Some(bmax.map_or(v, |m| m.max(v)));
+                        }
+                    }
+                    col_min[ci] = bmin;
+                    col_max[ci] = bmax;
+                } else if let Ok(casted) = cast(batch.column(ci).as_ref(), &ArrowDataType::Float64)
                     && let Some(arr) = casted.as_any().downcast_ref::<Float64Array>()
                 {
                     let mut bmin = col_min[ci];
@@ -378,7 +430,13 @@ pub async fn populate_sample_context_from_session(
                         let val = if arr.is_null(row) {
                             None
                         } else {
-                            let s = array_value_to_string(arr, row).unwrap_or_default();
+                            let s = if let Some(date_arr) =
+                                arr.as_any().downcast_ref::<Date32Array>()
+                            {
+                                date_arr.value(row).to_string()
+                            } else {
+                                array_value_to_string(arr, row).unwrap_or_default()
+                            };
                             if col_distinct[ci].len() < 10_000 {
                                 col_distinct[ci].insert(s.clone());
                             }
@@ -466,6 +524,7 @@ fn is_numeric_arrow_type(ty: &ArrowDataType) -> bool {
             | ArrowDataType::Float64
             | ArrowDataType::Decimal128(_, _)
             | ArrowDataType::Decimal256(_, _)
+            | ArrowDataType::Date32
     )
 }
 
@@ -485,9 +544,17 @@ pub struct OnlineLceTrainer {
     pub jgmp_bitmap_size: usize,
     pub sample_bitmap_num: usize,
     pub query_mask_p: f64,
+    /// When `true` and an estimator is already attached, online retraining continues
+    /// fine-tuning from the existing weights instead of rebuilding from scratch.
+    /// Defaults to `false`.
+    pub continue_from_weights: bool,
+    /// Explicit override for `estimator.fallback_unseen`. When `None`, the estimator's
+    /// default (`true`, respecting `OPTD_FALLBACK_UNSEEN`) is preserved.
+    pub fallback_unseen: Option<bool>,
     /// Bounded Algorithm R reservoir of raw query telemetry retained for periodic retraining.
     pub raw_reservoir: Vec<(String, RawQueryTelemetry)>,
     queries_ingested: usize,
+    online_queries_ingested: usize,
     reservoir_rng: StdRng,
     pub table_name_resolver: Option<TableNameResolver>,
     pub estimator: Option<Arc<CardinalityEstimator>>,
@@ -516,12 +583,33 @@ impl OnlineLceTrainer {
             jgmp_bitmap_size: 16,
             sample_bitmap_num: 16,
             query_mask_p: 0.20,
+            continue_from_weights: false,
+            fallback_unseen: None,
             raw_reservoir: Vec::new(),
             queries_ingested: 0,
+            online_queries_ingested: 0,
             reservoir_rng: StdRng::seed_from_u64(42),
             table_name_resolver: None,
             estimator: None,
         }
+    }
+
+    /// Opt in to continuing online retraining from the currently attached estimator weights.
+    pub fn with_continue_from_weights(mut self, enable: bool) -> Self {
+        self.continue_from_weights = enable;
+        self
+    }
+
+    /// Attach a pre-trained or checkpoint-loaded estimator (used when continuing from weights).
+    pub fn with_estimator(mut self, estimator: Arc<CardinalityEstimator>) -> Self {
+        self.estimator = Some(estimator);
+        self
+    }
+
+    /// Override `fallback_unseen` on estimators produced by this trainer.
+    pub fn with_fallback_unseen(mut self, enable: Option<bool>) -> Self {
+        self.fallback_unseen = enable;
+        self
     }
 
     /// Attach a [`TableNameResolver`] used to map physical scans back to registered table names.
@@ -604,7 +692,10 @@ impl OnlineLceTrainer {
 
                 for j in &sub.joins {
                     let real_j = featurizer.join_str_to_real_join(j);
-                    let norm_join = lce::featurizer::strip_join_instance_digits(&real_j);
+                    let norm_join = lce::featurizer::strip_join_instance_digits_with_tables(
+                        &real_j,
+                        &featurizer.tables,
+                    );
                     let mut parts: Vec<&str> = norm_join.split('=').collect();
                     parts.sort();
                     let key_join = parts.join(",");
@@ -690,7 +781,7 @@ impl OnlineLceTrainer {
     ) -> Result<EvalMetrics, String> {
         let featurizer = self.build_featurizer_from_telemetry(telemetry);
 
-        let mut estimator = match self.kind {
+        let estimator = match self.kind {
             LceModelKind::MscnSampleBm => {
                 let mut est = CardinalityEstimator::new_cold_start_from_featurizer(
                     featurizer,
@@ -723,9 +814,43 @@ impl OnlineLceTrainer {
                 est
             }
         };
+        let metrics =
+            self.fit_and_install_estimator(estimator, telemetry, epochs, lr, batch_size)?;
+
+        // Seed the raw reservoir when called as an initial training run (not a retrain
+        // snapshot from `self.raw_reservoir`).
+        if self.raw_reservoir.is_empty() && !telemetry.is_empty() {
+            for &(qname, raw) in telemetry {
+                self.push_to_reservoir(qname, raw.clone());
+            }
+        }
+        Ok(metrics)
+    }
+
+    fn push_to_reservoir(&mut self, query_name: &str, raw: RawQueryTelemetry) {
+        let cap = self.replay_buffer.capacity.max(1);
+        self.queries_ingested += 1;
+        if self.raw_reservoir.len() < cap {
+            self.raw_reservoir.push((query_name.to_string(), raw));
+        } else {
+            let j = self.reservoir_rng.gen_range(0..self.queries_ingested);
+            if j < cap {
+                self.raw_reservoir[j] = (query_name.to_string(), raw);
+            }
+        }
+    }
+
+    fn fit_and_install_estimator(
+        &mut self,
+        mut estimator: CardinalityEstimator,
+        telemetry: &[(&str, &RawQueryTelemetry)],
+        epochs: usize,
+        lr: f64,
+        batch_size: usize,
+    ) -> Result<EvalMetrics, String> {
         estimator.set_sample_context(Arc::clone(&self.sample_context));
 
-        self.replay_buffer = ReservoirReplayBuffer::new(
+        let mut buf = ReservoirReplayBuffer::new(
             self.replay_buffer.capacity,
             self.replay_buffer.retrain_interval,
         );
@@ -737,32 +862,40 @@ impl OnlineLceTrainer {
                 &target_featurizer,
                 idx as u64,
             );
-            self.replay_buffer.add_query(exp);
+            buf.add_query(exp);
         }
 
         let metrics = estimator
-            .fine_tune_from_replay(
-                &self.replay_buffer,
-                epochs,
-                lr,
-                batch_size,
-                default_device(),
-            )
+            .fine_tune_from_replay(&buf, epochs, lr, batch_size, default_device())
             .map_err(|e| e.to_string())?;
-        let explicit_fallback = std::env::var("OPTD_FALLBACK_UNSEEN")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        if !explicit_fallback {
-            estimator.set_check_experience(false);
-            estimator.set_fallback_unseen(false);
+        if let Some(fb) = self.fallback_unseen {
+            estimator.set_check_experience(fb);
+            estimator.set_fallback_unseen(fb);
         }
         estimator.clear_cache();
 
         let shared = Arc::new(estimator);
+        self.replay_buffer = buf;
         self.estimator = Some(Arc::clone(&shared));
         optd_core::lce::lce_global_state().set_shared_estimator(Some(shared));
         optd_core::lce::set_use_lce(true);
         Ok(metrics)
+    }
+
+    /// Fine-tunes a cloned copy of the existing estimator weights on `telemetry` without
+    /// rebuilding the featurizer or discarding previously learned weights.
+    fn fine_tune_existing_estimator(
+        &mut self,
+        prev: &Arc<CardinalityEstimator>,
+        telemetry: &[(&str, &RawQueryTelemetry)],
+        epochs: usize,
+        lr: f64,
+        batch_size: usize,
+    ) -> Result<EvalMetrics, String> {
+        let estimator = prev
+            .clone_for_retrain(default_device())
+            .map_err(|e| e.to_string())?;
+        self.fit_and_install_estimator(estimator, telemetry, epochs, lr, batch_size)
     }
 
     /// Saves the most recently trained estimator checkpoint to `path`.
@@ -802,23 +935,21 @@ impl OnlineLceTrainer {
         lr: f64,
         batch_size: usize,
     ) -> Result<Option<EvalMetrics>, String> {
-        let cap = self.replay_buffer.capacity.max(1);
-        self.queries_ingested += 1;
-        if self.raw_reservoir.len() < cap {
-            self.raw_reservoir.push((query_name.to_string(), raw));
-        } else {
-            let j = self.reservoir_rng.gen_range(0..self.queries_ingested);
-            if j < cap {
-                self.raw_reservoir[j] = (query_name.to_string(), raw);
-            }
-        }
+        self.push_to_reservoir(query_name, raw);
+        self.online_queries_ingested += 1;
 
         let interval = self.replay_buffer.retrain_interval.max(1);
-        if self.queries_ingested.is_multiple_of(interval) {
+        if self.online_queries_ingested.is_multiple_of(interval) {
             let snapshot: Vec<(String, RawQueryTelemetry)> = self.raw_reservoir.clone();
             let borrowed: Vec<(&str, &RawQueryTelemetry)> =
                 snapshot.iter().map(|(n, r)| (n.as_str(), r)).collect();
-            let metrics = self.train_on_telemetry(&borrowed, epochs, lr, batch_size)?;
+            let metrics = if self.continue_from_weights
+                && let Some(prev) = self.estimator.clone()
+            {
+                self.fine_tune_existing_estimator(&prev, &borrowed, epochs, lr, batch_size)?
+            } else {
+                self.train_on_telemetry(&borrowed, epochs, lr, batch_size)?
+            };
             Ok(Some(metrics))
         } else {
             Ok(None)
@@ -984,15 +1115,33 @@ fn collect_subtree_telemetry_inner(
 
     let is_hash_or_nl_join = any.downcast_ref::<HashJoinExec>().is_some()
         || any.downcast_ref::<NestedLoopJoinExec>().is_some();
-    let mut build_empty = false;
+    let mut probe_skipped_by_join = false;
     if is_hash_or_nl_join && children.len() == 2 {
         let left_state =
             collect_subtree_telemetry_inner(children[0], out, node_incomplete, resolver);
-        build_empty = output_rows_or_zero(children[0]) == 0.0;
+        let build_empty = output_rows_or_zero(children[0]) == 0.0;
+        let probe_may_be_unread = match any.downcast_ref::<HashJoinExec>() {
+            Some(hj) => {
+                build_empty
+                    || (!hj.on.is_empty()
+                        && children[1]
+                            .metrics()
+                            .and_then(|m| m.output_rows())
+                            .is_none_or(|r| r == 0))
+            }
+            None => {
+                build_empty
+                    || children[1]
+                        .metrics()
+                        .and_then(|m| m.output_rows())
+                        .is_none()
+            }
+        };
+        probe_skipped_by_join = probe_may_be_unread;
         let right_state = collect_subtree_telemetry_inner(
             children[1],
             out,
-            node_incomplete || build_empty,
+            node_incomplete || probe_may_be_unread,
             resolver,
         );
         for cs in [left_state, right_state] {
@@ -1073,8 +1222,10 @@ fn collect_subtree_telemetry_inner(
                 incomplete: node_incomplete,
             });
         let had_preds_before = !current.predicates.is_empty();
+        let filter_schema = filter_exec.input().schema();
         let fully_modeled = extract_physical_predicates(
             filter_exec.predicate(),
+            filter_schema.as_ref(),
             &child.columns,
             &mut current.predicates,
             &mut current.joins,
@@ -1115,17 +1266,21 @@ fn collect_subtree_telemetry_inner(
         let mut iter = child_states.into_iter();
         let left = iter.next().expect("HashJoinExec left child");
         let mut right = iter.next().expect("HashJoinExec right child");
-        let mut join_unsupported = unsupported || join_exec.join_type != DFJoinType::Inner;
+        let mut join_unsupported = unsupported
+            || join_exec.join_type != DFJoinType::Inner
+            || join_exec.mode == PartitionMode::Partitioned;
         let join_incomplete =
-            node_incomplete || left.incomplete || (right.incomplete && !build_empty);
+            node_incomplete || left.incomplete || (right.incomplete && !probe_skipped_by_join);
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
 
+        let left_schema = join_exec.left().schema();
+        let right_schema = join_exec.right().schema();
         for (l_expr, r_expr) in &join_exec.on {
             if let (Some(lc), Some(rc)) = (
-                format_physical_column(l_expr, &left.columns),
-                format_physical_column(r_expr, &right.columns),
+                format_physical_column(l_expr, left_schema.as_ref(), &left.columns),
+                format_physical_column(r_expr, right_schema.as_ref(), &right.columns),
             ) {
                 push_canonical_join(&mut current.joins, lc, rc);
             } else {
@@ -1169,7 +1324,7 @@ fn collect_subtree_telemetry_inner(
         let mut right = iter.next().expect("NestedLoopJoinExec right child");
         let mut join_unsupported = unsupported || *nlj_exec.join_type() != DFJoinType::Inner;
         let join_incomplete =
-            node_incomplete || left.incomplete || (right.incomplete && !build_empty);
+            node_incomplete || left.incomplete || (right.incomplete && !probe_skipped_by_join);
         if disambiguate_join_children(&left, &mut right) {
             rebuild_join_telemetry(&mut current, &left, &right);
         }
@@ -1238,7 +1393,7 @@ fn collect_subtree_telemetry_inner(
             .expr()
             .iter()
             .map(|pe| {
-                if let Some(col) = unwrap_physical_column(&pe.expr)
+                if let Some(col) = unwrap_projection_column(&pe.expr)
                     && let Some(origin) = child_cols.get(col.index())
                 {
                     return origin.clone();
@@ -1283,21 +1438,11 @@ fn collect_subtree_telemetry_inner(
             }
         }
     }
-    let node_unsupported = unsupported
-        || any.downcast_ref::<AggregateExec>().is_some()
-        || any.downcast_ref::<GlobalLimitExec>().is_some()
-        || any.downcast_ref::<LocalLimitExec>().is_some();
+    // Default-deny unrecognized operators (e.g. SortMergeJoinExec, UnionExec, future nodes)
+    // so they cannot emit misleading labels as if they passed rows through unchanged.
+    let node_unsupported = true;
     let other_incomplete = node_incomplete || child_states.iter().any(|c| c.incomplete);
     canonicalize_telemetry(&mut current);
-
-    if has_rows_metric
-        && !node_unsupported
-        && !other_incomplete
-        && !current.tables.is_empty()
-        && is_significant_operator(plan)
-    {
-        out.push(current.clone());
-    }
 
     SubtreeState {
         telem: current,
@@ -1333,14 +1478,6 @@ fn has_aggregate_operator(plan: &Arc<dyn ExecutionPlan>) -> bool {
     plan.children().iter().any(|c| has_aggregate_operator(c))
 }
 
-fn is_significant_operator(plan: &Arc<dyn ExecutionPlan>) -> bool {
-    let name = plan.name();
-    name.contains("Join")
-        || name.contains("Filter")
-        || name.contains("Scan")
-        || name.contains("DataSource")
-}
-
 fn output_rows_or_zero(plan: &Arc<dyn ExecutionPlan>) -> f64 {
     plan.metrics()
         .and_then(|m| m.output_rows())
@@ -1364,7 +1501,10 @@ fn push_canonical_join(joins: &mut Vec<String>, c1: String, c2: String) {
 }
 
 fn rewrite_qualified_alias(col: &str, renames: &HashMap<String, String>) -> String {
-    if let Some((prefix, rest)) = col.split_once('.')
+    if let Some(new_tbl) = renames.get(col) {
+        return new_tbl.clone();
+    }
+    if let Some((prefix, rest)) = col.rsplit_once('.')
         && let Some(new_prefix) = renames.get(prefix)
     {
         return format!("{new_prefix}.{rest}");
@@ -1462,8 +1602,6 @@ fn is_passthrough_wrapper(any: &dyn std::any::Any, name: &str) -> bool {
         || any.downcast_ref::<SortExec>().is_some()
         || any.downcast_ref::<SortPreservingMergeExec>().is_some()
         || any.downcast_ref::<CoalescePartitionsExec>().is_some()
-        || any.downcast_ref::<LocalLimitExec>().is_some()
-        || any.downcast_ref::<GlobalLimitExec>().is_some()
 }
 
 fn extract_datasource_state(
@@ -1517,7 +1655,7 @@ fn extract_datasource_state(
         .iter()
         .map(|field| {
             let fname = field.name();
-            if let Some((q, col)) = fname.split_once('.') {
+            if let Some((q, col)) = fname.rsplit_once('.') {
                 push_unique(&mut telem.tables, q.to_string());
                 (Some(q.to_string()), col.to_string())
             } else {
@@ -1536,7 +1674,7 @@ fn fallback_columns_from_schema(
         .iter()
         .map(|field| {
             let fname = field.name();
-            if let Some((q, col)) = fname.split_once('.') {
+            if let Some((q, col)) = fname.rsplit_once('.') {
                 (Some(q.to_string()), col.to_string())
             } else {
                 (None, fname.clone())
@@ -1595,29 +1733,57 @@ fn format_origin(origin: &ColumnOrigin) -> String {
     }
 }
 
-fn unwrap_physical_column(expr: &Arc<dyn PhysicalExpr>) -> Option<&PhysicalColumn> {
+fn unwrap_projection_column(expr: &Arc<dyn PhysicalExpr>) -> Option<&PhysicalColumn> {
     let any: &dyn std::any::Any = expr.as_ref();
     if let Some(col) = any.downcast_ref::<PhysicalColumn>() {
         Some(col)
     } else if let Some(cast) = any.downcast_ref::<CastExpr>() {
-        unwrap_physical_column(cast.expr())
+        unwrap_projection_column(cast.expr())
     } else if let Some(try_cast) = any.downcast_ref::<TryCastExpr>() {
-        unwrap_physical_column(try_cast.expr())
+        unwrap_projection_column(try_cast.expr())
     } else {
         None
     }
 }
 
-fn unwrap_physical_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<PredicateValue> {
+fn unwrap_widening_cast<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> Option<&'a Arc<dyn PhysicalExpr>> {
+    let any: &dyn std::any::Any = expr.as_ref();
+    let (inner, to_ty) = if let Some(cast) = any.downcast_ref::<CastExpr>() {
+        (cast.expr(), cast.cast_type())
+    } else if let Some(try_cast) = any.downcast_ref::<TryCastExpr>() {
+        (try_cast.expr(), try_cast.cast_type())
+    } else {
+        return None;
+    };
+    let from_ty = inner.data_type(schema).ok()?;
+    optd_core::lce::is_widening_cast(&from_ty, to_ty).then_some(inner)
+}
+
+fn unwrap_physical_column<'a>(
+    expr: &'a Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> Option<&'a PhysicalColumn> {
+    if let Some(col) = (expr.as_ref() as &dyn std::any::Any).downcast_ref::<PhysicalColumn>() {
+        Some(col)
+    } else {
+        unwrap_physical_column(unwrap_widening_cast(expr, schema)?, schema)
+    }
+}
+
+fn unwrap_physical_literal(
+    expr: &Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
+) -> Option<PredicateValue> {
     let any: &dyn std::any::Any = expr.as_ref();
     if let Some(lit) = any.downcast_ref::<Literal>() {
         df_scalar_to_predicate_value(lit.value())
-    } else if let Some(cast) = any.downcast_ref::<CastExpr>() {
-        unwrap_physical_literal(cast.expr())
-    } else if let Some(try_cast) = any.downcast_ref::<TryCastExpr>() {
-        unwrap_physical_literal(try_cast.expr())
+    } else if let Some(inner) = unwrap_widening_cast(expr, schema) {
+        unwrap_physical_literal(inner, schema)
     } else if let Some(neg) = any.downcast_ref::<NegativeExpr>() {
-        match unwrap_physical_literal(neg.arg())? {
+        match unwrap_physical_literal(neg.arg(), schema)? {
             PredicateValue::Int(i) => Some(PredicateValue::Int(-i)),
             PredicateValue::Float(f) => Some(PredicateValue::Float(-f)),
             _ => None,
@@ -1629,9 +1795,10 @@ fn unwrap_physical_literal(expr: &Arc<dyn PhysicalExpr>) -> Option<PredicateValu
 
 fn format_physical_column(
     expr: &Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
     origins: &[ColumnOrigin],
 ) -> Option<String> {
-    let col = unwrap_physical_column(expr)?;
+    let col = unwrap_physical_column(expr, schema)?;
     let origin = origins.get(col.index());
     Some(match origin {
         Some(orig) => format_origin(orig),
@@ -1685,11 +1852,18 @@ fn extract_join_filter_features(
             JoinSide::None => (None, format!("col_{}", ci.index)),
         })
         .collect();
-    extract_physical_predicates(jf.expression(), &filter_origins, predicates, joins)
+    extract_physical_predicates(
+        jf.expression(),
+        jf.schema().as_ref(),
+        &filter_origins,
+        predicates,
+        joins,
+    )
 }
 
 fn try_extract_physical_or_in_list(
     expr: &Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
     origins: &[ColumnOrigin],
 ) -> Option<(String, Vec<PredicateValue>)> {
     let mut leaves = Vec::new();
@@ -1706,13 +1880,13 @@ fn try_extract_physical_or_in_list(
             return None;
         }
         let (col, val) = if let (Some(c), Some(v)) = (
-            format_physical_column(bin.left(), origins),
-            unwrap_physical_literal(bin.right()),
+            format_physical_column(bin.left(), schema, origins),
+            unwrap_physical_literal(bin.right(), schema),
         ) {
             (c, v)
         } else if let (Some(c), Some(v)) = (
-            format_physical_column(bin.right(), origins),
-            unwrap_physical_literal(bin.left()),
+            format_physical_column(bin.right(), schema, origins),
+            unwrap_physical_literal(bin.left(), schema),
         ) {
             (c, v)
         } else {
@@ -1747,6 +1921,7 @@ fn collect_or_branches<'a>(
 
 fn try_extract_physical_general_or(
     expr: &Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
     origins: &[ColumnOrigin],
 ) -> Option<Predicate> {
     let mut leaves = Vec::new();
@@ -1761,8 +1936,13 @@ fn try_extract_physical_general_or(
     for branch in leaves {
         let mut branch_preds = Vec::new();
         let mut branch_joins = Vec::new();
-        if !extract_physical_predicates(branch, origins, &mut branch_preds, &mut branch_joins)
-            || !branch_joins.is_empty()
+        if !extract_physical_predicates(
+            branch,
+            schema,
+            origins,
+            &mut branch_preds,
+            &mut branch_joins,
+        ) || !branch_joins.is_empty()
             || branch_preds.is_empty()
         {
             return None;
@@ -1771,8 +1951,8 @@ fn try_extract_physical_general_or(
         for p in branch_preds {
             let tbl = p
                 .column
-                .split('.')
-                .next()
+                .rsplit_once('.')
+                .map(|(t, _)| t)
                 .unwrap_or(p.column.as_str())
                 .to_string();
             match &owner {
@@ -1798,6 +1978,7 @@ fn try_extract_physical_general_or(
 
 fn extract_physical_predicates(
     expr: &Arc<dyn PhysicalExpr>,
+    schema: &datafusion::arrow::datatypes::Schema,
     origins: &[ColumnOrigin],
     predicates: &mut Vec<Predicate>,
     joins: &mut Vec<String>,
@@ -1807,12 +1988,16 @@ fn extract_physical_predicates(
     if let Some(bin) = any.downcast_ref::<BinaryExpr>() {
         match *bin.op() {
             DFLogicalOp::And => {
-                let l_ok = extract_physical_predicates(bin.left(), origins, predicates, joins);
-                let r_ok = extract_physical_predicates(bin.right(), origins, predicates, joins);
+                let l_ok =
+                    extract_physical_predicates(bin.left(), schema, origins, predicates, joins);
+                let r_ok =
+                    extract_physical_predicates(bin.right(), schema, origins, predicates, joins);
                 return l_ok && r_ok;
             }
             DFLogicalOp::Or => {
-                if let Some((column, values)) = try_extract_physical_or_in_list(expr, origins) {
+                if let Some((column, values)) =
+                    try_extract_physical_or_in_list(expr, schema, origins)
+                {
                     predicates.push(Predicate {
                         column,
                         operator: "in".to_string(),
@@ -1820,7 +2005,7 @@ fn extract_physical_predicates(
                     });
                     return true;
                 }
-                if let Some(or_pred) = try_extract_physical_general_or(expr, origins) {
+                if let Some(or_pred) = try_extract_physical_general_or(expr, schema, origins) {
                     predicates.push(or_pred);
                     return true;
                 }
@@ -1828,8 +2013,8 @@ fn extract_physical_predicates(
             }
             DFLogicalOp::Eq => {
                 if let (Some(c1), Some(c2)) = (
-                    format_physical_column(bin.left(), origins),
-                    format_physical_column(bin.right(), origins),
+                    format_physical_column(bin.left(), schema, origins),
+                    format_physical_column(bin.right(), schema, origins),
                 ) {
                     push_canonical_join(joins, c1, c2);
                     return true;
@@ -1840,8 +2025,8 @@ fn extract_physical_predicates(
             | DFLogicalOp::ILikeMatch
             | DFLogicalOp::NotILikeMatch => {
                 if let (Some(col), Some(val)) = (
-                    format_physical_column(bin.left(), origins),
-                    unwrap_physical_literal(bin.right()),
+                    format_physical_column(bin.left(), schema, origins),
+                    unwrap_physical_literal(bin.right(), schema),
                 ) {
                     let op_str = match *bin.op() {
                         DFLogicalOp::LikeMatch => "like",
@@ -1863,13 +2048,13 @@ fn extract_physical_predicates(
         }
 
         let (col_opt, val_opt, flipped) = if let (Some(col), Some(val)) = (
-            format_physical_column(bin.left(), origins),
-            unwrap_physical_literal(bin.right()),
+            format_physical_column(bin.left(), schema, origins),
+            unwrap_physical_literal(bin.right(), schema),
         ) {
             (Some(col), Some(val), false)
         } else if let (Some(col), Some(val)) = (
-            format_physical_column(bin.right(), origins),
-            unwrap_physical_literal(bin.left()),
+            format_physical_column(bin.right(), schema, origins),
+            unwrap_physical_literal(bin.left(), schema),
         ) {
             (Some(col), Some(val), true)
         } else {
@@ -1922,9 +2107,12 @@ fn extract_physical_predicates(
     }
 
     if let Some(in_list) = any.downcast_ref::<InListExpr>() {
-        if let Some(column) = format_physical_column(in_list.expr(), origins) {
-            let vals: Option<Vec<PredicateValue>> =
-                in_list.list().iter().map(unwrap_physical_literal).collect();
+        if let Some(column) = format_physical_column(in_list.expr(), schema, origins) {
+            let vals: Option<Vec<PredicateValue>> = in_list
+                .list()
+                .iter()
+                .map(|e| unwrap_physical_literal(e, schema))
+                .collect();
             if let Some(values) = vals {
                 predicates.push(Predicate {
                     column,
@@ -1943,8 +2131,8 @@ fn extract_physical_predicates(
 
     if let Some(like_expr) = any.downcast_ref::<LikeExpr>() {
         if let (Some(column), Some(value)) = (
-            format_physical_column(like_expr.expr(), origins),
-            unwrap_physical_literal(like_expr.pattern()),
+            format_physical_column(like_expr.expr(), schema, origins),
+            unwrap_physical_literal(like_expr.pattern(), schema),
         ) {
             let op_str = match (like_expr.negated(), like_expr.case_insensitive()) {
                 (false, false) => "like",
@@ -1963,7 +2151,7 @@ fn extract_physical_predicates(
     }
 
     if let Some(is_null) = any.downcast_ref::<IsNullExpr>() {
-        if let Some(column) = format_physical_column(is_null.arg(), origins) {
+        if let Some(column) = format_physical_column(is_null.arg(), schema, origins) {
             predicates.push(Predicate {
                 column,
                 operator: "is_null".to_string(),
@@ -1975,7 +2163,7 @@ fn extract_physical_predicates(
     }
 
     if let Some(is_not_null) = any.downcast_ref::<IsNotNullExpr>() {
-        if let Some(column) = format_physical_column(is_not_null.arg(), origins) {
+        if let Some(column) = format_physical_column(is_not_null.arg(), schema, origins) {
             predicates.push(Predicate {
                 column,
                 operator: "is_not_null".to_string(),
@@ -1989,10 +2177,13 @@ fn extract_physical_predicates(
     if let Some(not_expr) = any.downcast_ref::<NotExpr>()
         && let Some(in_list) =
             (not_expr.arg().as_ref() as &dyn std::any::Any).downcast_ref::<InListExpr>()
-        && let Some(column) = format_physical_column(in_list.expr(), origins)
+        && let Some(column) = format_physical_column(in_list.expr(), schema, origins)
     {
-        let vals: Option<Vec<PredicateValue>> =
-            in_list.list().iter().map(unwrap_physical_literal).collect();
+        let vals: Option<Vec<PredicateValue>> = in_list
+            .list()
+            .iter()
+            .map(|e| unwrap_physical_literal(e, schema))
+            .collect();
         if let Some(values) = vals {
             predicates.push(Predicate {
                 column,
@@ -3264,7 +3455,7 @@ mod tests {
         for (sql, expected_tbl, expected_rows) in [
             ("SELECT id FROM mem_a", "mem_a", 2.0),
             ("SELECT id FROM mem_b", "mem_b", 3.0),
-            ("SELECT id FROM analytics.events", "events", 4.0),
+            ("SELECT id FROM analytics.events", "analytics.events", 4.0),
         ] {
             let exec = runner.plan_and_execute_sql(sql).await.unwrap();
             let raw = collect_raw_query_telemetry_with_resolver(
@@ -3348,5 +3539,497 @@ mod tests {
             "unread probe side under empty NLJ build side must not be recorded: {:?}",
             raw.subtrees
         );
+    }
+
+    fn test_session(physical_planning: bool) -> SessionContext {
+        use datafusion::prelude::SessionConfig;
+        let cfg = disable_dynamic_filters(
+            SessionConfig::new()
+                .with_information_schema(true)
+                .with_option_extension(crate::config::OptdExtensionConfig {
+                    physical_planning,
+                    ..Default::default()
+                }),
+        );
+        SessionContext::new_with_config(cfg)
+    }
+
+    fn register_mem_table(
+        session: &SessionContext,
+        name: &str,
+        fields: Vec<datafusion::arrow::datatypes::Field>,
+        cols: Vec<Arc<dyn Array>>,
+    ) {
+        use datafusion::arrow::datatypes::Schema;
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::datasource::MemTable;
+        let schema = Arc::new(Schema::new(fields));
+        let batch = RecordBatch::try_new(schema.clone(), cols).unwrap();
+        session
+            .register_table(
+                name,
+                Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap()),
+            )
+            .unwrap();
+    }
+
+    fn tiny_sample_context(names: &[&str]) -> Arc<SampleContext> {
+        let mut ctx = SampleContext::default();
+        let cols = HashMap::from([(
+            "id".to_string(),
+            vec![Some("1".to_string()), Some("2".to_string())],
+        )]);
+        let ids = HashMap::from([("id".to_string(), vec![Some(1), Some(2)])]);
+        for &name in names {
+            ctx.samples.insert(
+                name.to_string(),
+                TableSample {
+                    name: name.to_string(),
+                    num_rows: 2,
+                    columns: cols.clone(),
+                    id_columns: ids.clone(),
+                },
+            );
+        }
+        Arc::new(ctx)
+    }
+
+    #[tokio::test]
+    async fn test_date32_signature_parity_and_sample_selectivity() {
+        use datafusion::arrow::array::Date32Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        let session = test_session(true);
+        // 1995-03-15 == 9204 days since UNIX epoch.
+        let cutoff = optd_core::lce::parse_iso_date_to_days("1995-03-15").unwrap();
+        assert_eq!(cutoff, 9204);
+        let dates: Vec<i32> = (0..100).map(|i| cutoff - 50 + i).collect();
+        register_mem_table(
+            &session,
+            "orders",
+            vec![Field::new("o_orderdate", DataType::Date32, false)],
+            vec![Arc::new(Date32Array::from(dates))],
+        );
+
+        let meta = populate_sample_context_from_session(&session, &["orders".to_string()], 100)
+            .await
+            .unwrap();
+        let stat = meta.column_stats.get("orders.o_orderdate").unwrap();
+        assert!(stat.continuous, "Date32 column stat should be continuous");
+        assert!((stat.min_value - (cutoff - 50) as f64).abs() < 1e-6);
+
+        let sql = "SELECT o_orderdate FROM orders WHERE o_orderdate < CAST('1995-03-15' AS DATE)";
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+        let exec = runner.plan_and_execute_sql(sql).await.unwrap();
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        let sub = raw
+            .subtrees
+            .iter()
+            .find(|s| !s.predicates.is_empty())
+            .expect("expected filtered orders subtree");
+        let telem_sig = lce::canonical_subplan_signature(&sub.tables, &sub.joins, &sub.predicates);
+
+        let sel = exec.planned_query.query.root().expect("query root");
+        let features = optd_core::lce::LceFeatureExtractor::extract(sel, &exec.planned_query.query);
+        let (planner_sig, _) = optd_core::lce::canonical_resolved_signature(
+            &features.tables,
+            &features.joins,
+            &features.predicates,
+        );
+        assert_eq!(planner_sig, telem_sig);
+
+        let selectivity = meta
+            .sample_context
+            .samples
+            .get("orders")
+            .unwrap()
+            .full_sample_selectivity(&sub.predicates);
+        assert!(
+            (selectivity - 0.5).abs() < 0.05,
+            "expected ~0.50 date selectivity, got {selectivity}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_null_join_keys_suppress_false_zero_probe_label() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        let session = test_session(true);
+        let dim_a: Vec<i64> = (0..100).collect();
+        let dim_id: Vec<Option<i64>> = (0..100)
+            .map(|a| if a == 7 { None } else { Some(a) })
+            .collect();
+        register_mem_table(
+            &session,
+            "dim",
+            vec![
+                Field::new("a", DataType::Int64, false),
+                Field::new("id", DataType::Int64, true),
+            ],
+            vec![
+                Arc::new(Int64Array::from(dim_a)),
+                Arc::new(Int64Array::from(dim_id)),
+            ],
+        );
+        register_mem_table(
+            &session,
+            "fact",
+            vec![
+                Field::new("dim_id", DataType::Int64, false),
+                Field::new("b", DataType::Int64, false),
+            ],
+            vec![
+                Arc::new(Int64Array::from(
+                    (0..10_000).map(|i| i % 100).collect::<Vec<i64>>(),
+                )),
+                Arc::new(Int64Array::from(
+                    (0..10_000).map(|i| i % 10).collect::<Vec<i64>>(),
+                )),
+            ],
+        );
+
+        let sql = "SELECT fact.b FROM dim JOIN fact ON dim.id = fact.dim_id WHERE dim.a = 7 AND fact.b > 4";
+        let resolver = TableNameResolver::from_session(&session).await;
+        let exec = crate::runner::OptdRunner::new(session)
+            .plan_and_execute_sql(sql)
+            .await
+            .unwrap();
+        assert_eq!(exec.row_count, 0);
+
+        let raw = collect_raw_query_telemetry_with_resolver(
+            &exec.physical_plan,
+            exec.row_count,
+            Some(&resolver),
+        );
+        assert!(
+            raw.subtrees
+                .iter()
+                .all(|s| !(s.tables == vec!["fact".to_string()] && s.actual_rows == 0.0)),
+            "probe-side fact scan with b > 4 must NOT be labelled 0 rows when build keys are all NULL: {:?}",
+            raw.subtrees
+        );
+    }
+
+    #[tokio::test]
+    async fn test_union_all_and_sort_merge_join_and_lossy_cast_are_unsupported() {
+        use datafusion::arrow::array::{Float64Array, Int64Array};
+        use datafusion::arrow::datatypes::{DataType, Field};
+        use datafusion::arrow::record_batch::RecordBatch;
+        use datafusion::physical_plan::collect;
+
+        let session = test_session(true);
+        let prices: Vec<f64> = (0..10).map(|i| 3.0 + i as f64 * 0.1).collect();
+        register_mem_table(
+            &session,
+            "items",
+            vec![Field::new("price", DataType::Float64, false)],
+            vec![Arc::new(Float64Array::from(prices))],
+        );
+        let k_vals: Arc<dyn Array> = Arc::new(Int64Array::from(vec![1, 2, 3]));
+        register_mem_table(
+            &session,
+            "t_a",
+            vec![Field::new("k", DataType::Int64, false)],
+            vec![Arc::clone(&k_vals)],
+        );
+        register_mem_table(
+            &session,
+            "t_b",
+            vec![Field::new("k", DataType::Int64, false)],
+            vec![k_vals],
+        );
+
+        let resolver = TableNameResolver::from_session(&session).await;
+
+        let plan = session
+            .sql("SELECT k FROM t_a UNION ALL SELECT k FROM t_b")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rows: usize = collect(Arc::clone(&plan), session.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 6);
+        let raw_union = collect_raw_query_telemetry_with_resolver(&plan, rows, Some(&resolver));
+        assert!(raw_union.subtrees.iter().all(|s| s.actual_rows < 6.0));
+
+        let plan = session
+            .sql("SELECT price FROM items WHERE CAST(price AS INT) = 3")
+            .await
+            .unwrap()
+            .create_physical_plan()
+            .await
+            .unwrap();
+        let rows: usize = collect(Arc::clone(&plan), session.task_ctx())
+            .await
+            .unwrap()
+            .iter()
+            .map(RecordBatch::num_rows)
+            .sum();
+        assert_eq!(rows, 10);
+        let raw_cast = collect_raw_query_telemetry_with_resolver(&plan, rows, Some(&resolver));
+        assert!(raw_cast.subtrees.iter().all(|s| s.predicates.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn test_same_table_name_in_different_schemas_stay_distinct() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        let session = test_session(true);
+        session.sql("CREATE SCHEMA s2").await.unwrap();
+        register_mem_table(
+            &session,
+            "public.items",
+            vec![Field::new("id", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        );
+        register_mem_table(
+            &session,
+            "s2.items",
+            vec![Field::new("id", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5]))],
+        );
+
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+
+        for (sql, expected_tbl, expected_rows) in [
+            ("SELECT id FROM public.items", "items", 2.0),
+            ("SELECT id FROM s2.items", "s2.items", 5.0),
+        ] {
+            let exec = runner.plan_and_execute_sql(sql).await.unwrap();
+            let raw = collect_raw_query_telemetry_with_resolver(
+                &exec.physical_plan,
+                exec.row_count,
+                Some(&resolver),
+            );
+            assert!(raw.subtrees.iter().any(|s| {
+                s.tables == vec![expected_tbl.to_string()] && s.actual_rows == expected_rows
+            }));
+        }
+    }
+
+    #[test]
+    fn test_online_retraining_seeds_reservoir_and_defaults_fallback_unseen_on() {
+        let mut trainer = OnlineLceTrainer::new(
+            LceModelKind::MscnSampleBm,
+            vec!["big".to_string(), "small".to_string()],
+            tiny_sample_context(&["big", "small"]),
+            HashMap::new(),
+            DEFAULT_RESERVOIR_CAPACITY,
+            2,
+        );
+        assert!(!trainer.continue_from_weights);
+
+        let make_raw = |tbl: &str, actual_rows: f64| RawQueryTelemetry {
+            subtrees: vec![SubtreeTelemetry {
+                tables: vec![tbl.to_string()],
+                joins: vec![],
+                predicates: vec![],
+                actual_rows,
+            }],
+            plan_has_limit: false,
+        };
+        let big_raw = make_raw("big", 1_000_000.0);
+        let init_data: Vec<(&str, &RawQueryTelemetry)> =
+            (0..10).map(|_| ("q_big", &big_raw)).collect();
+        trainer.train_on_telemetry(&init_data, 5, 0.01, 4).unwrap();
+        assert_eq!(trainer.raw_reservoir.len(), 10);
+        assert!(trainer.estimator.as_ref().unwrap().fallback_unseen);
+
+        let small_raw = make_raw("small", 10.0);
+        assert!(
+            trainer
+                .ingest_raw_telemetry("s1", small_raw.clone(), 5, 0.01, 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            trainer
+                .ingest_raw_telemetry("s2", small_raw, 5, 0.01, 4)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(trainer.raw_reservoir.len(), 12);
+        assert!(trainer.raw_reservoir.iter().any(|(_, r)| {
+            r.subtrees
+                .iter()
+                .any(|s| s.tables == vec!["big".to_string()])
+        }));
+    }
+
+    #[test]
+    fn test_online_retrain_cadence_ignores_seeded_initial_queries() {
+        let mut trainer = OnlineLceTrainer::new(
+            LceModelKind::MscnSampleBm,
+            vec!["t".to_string()],
+            tiny_sample_context(&["t"]),
+            HashMap::new(),
+            DEFAULT_RESERVOIR_CAPACITY,
+            3,
+        );
+        let raw = RawQueryTelemetry {
+            subtrees: vec![SubtreeTelemetry {
+                tables: vec!["t".to_string()],
+                joins: vec![],
+                predicates: vec![],
+                actual_rows: 100.0,
+            }],
+            plan_has_limit: false,
+        };
+        let init_data: Vec<(&str, &RawQueryTelemetry)> = (0..5).map(|_| ("init", &raw)).collect();
+        trainer.train_on_telemetry(&init_data, 2, 0.01, 4).unwrap();
+        assert_eq!(trainer.raw_reservoir.len(), 5);
+
+        assert!(
+            trainer
+                .ingest_raw_telemetry("o1", raw.clone(), 2, 0.01, 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            trainer
+                .ingest_raw_telemetry("o2", raw.clone(), 2, 0.01, 4)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            trainer
+                .ingest_raw_telemetry("o3", raw, 2, 0.01, 4)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(trainer.raw_reservoir.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_schema_qualified_filter_and_join_end_to_end() {
+        use datafusion::arrow::array::Int64Array;
+        use datafusion::arrow::datatypes::{DataType, Field};
+
+        // Use logical conversion because `to_df_physical.rs` currently fails to resolve
+        // schema-qualified column qualifiers (e.g. `s2.items.id`) in `WHERE` predicates.
+        let session = test_session(false);
+        session.sql("CREATE SCHEMA s2").await.unwrap();
+        register_mem_table(
+            &session,
+            "s2.items",
+            vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("cat_id", DataType::Int64, false),
+            ],
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5])),
+                Arc::new(Int64Array::from(vec![10, 10, 20, 20, 30])),
+            ],
+        );
+        register_mem_table(
+            &session,
+            "s2.cats",
+            vec![Field::new("id", DataType::Int64, false)],
+            vec![Arc::new(Int64Array::from(vec![10, 20]))],
+        );
+
+        let tables = vec!["s2.items".to_string(), "s2.cats".to_string()];
+        let meta = populate_sample_context_from_session(&session, &tables, 100)
+            .await
+            .unwrap();
+        let resolver = TableNameResolver::from_session(&session).await;
+        let runner = crate::runner::OptdRunner::new(session);
+
+        let f_exec = runner
+            .plan_and_execute_sql("SELECT i.id FROM s2.items i WHERE i.id > 2")
+            .await
+            .unwrap();
+        let f_raw = collect_raw_query_telemetry_with_resolver(
+            &f_exec.physical_plan,
+            f_exec.row_count,
+            Some(&resolver),
+        );
+        let f_sub = f_raw
+            .subtrees
+            .iter()
+            .find(|s| !s.predicates.is_empty())
+            .expect("expected filtered s2.items subtree");
+        assert_eq!(f_sub.tables, vec!["s2.items".to_string()]);
+        let sel = meta
+            .sample_context
+            .samples
+            .get("s2.items")
+            .unwrap()
+            .full_sample_selectivity(&f_sub.predicates);
+        assert!((sel - 0.6).abs() < 1e-6);
+
+        let f_feats = optd_core::lce::LceFeatureExtractor::extract(
+            f_exec.planned_query.query.root().unwrap(),
+            &f_exec.planned_query.query,
+        );
+        let (planner_sig, _) = optd_core::lce::canonical_resolved_signature(
+            &f_feats.tables,
+            &f_feats.joins,
+            &f_feats.predicates,
+        );
+        assert_eq!(
+            planner_sig,
+            lce::canonical_subplan_signature(&f_sub.tables, &f_sub.joins, &f_sub.predicates)
+        );
+
+        let j_exec = runner
+            .plan_and_execute_sql(
+                "SELECT i.id FROM s2.items i JOIN s2.cats c ON i.cat_id = c.id WHERE i.id > 2",
+            )
+            .await
+            .unwrap();
+        let j_raw = collect_raw_query_telemetry_with_resolver(
+            &j_exec.physical_plan,
+            j_exec.row_count,
+            Some(&resolver),
+        );
+        let j_sub = j_raw
+            .subtrees
+            .iter()
+            .find(|s| !s.joins.is_empty())
+            .expect("expected join subtree on s2.items and s2.cats");
+        let probe = lce::estimator::SubplanQuery {
+            query_name: None,
+            tables: j_sub.tables.clone(),
+            predicates: j_sub.predicates.clone(),
+            joins: j_sub.joins.clone(),
+        };
+
+        for kind in [LceModelKind::MscnSampleBm, LceModelKind::Jgmp] {
+            let mut trainer = OnlineLceTrainer::new(
+                kind,
+                tables.clone(),
+                Arc::clone(&meta.sample_context),
+                meta.column_stats.clone(),
+                DEFAULT_RESERVOIR_CAPACITY,
+                10,
+            )
+            .with_table_row_counts(meta.table_row_counts.clone())
+            .with_table_name_resolver(resolver.clone());
+            trainer
+                .train_on_telemetry(&[("q_filter", &f_raw), ("q_join", &j_raw)], 3, 0.01, 4)
+                .unwrap();
+            let est = trainer
+                .estimator
+                .as_ref()
+                .unwrap()
+                .estimate_one(&probe)
+                .unwrap();
+            assert!(est.is_finite() && est >= 1.0, "{kind:?}: bad est {est}");
+        }
     }
 }

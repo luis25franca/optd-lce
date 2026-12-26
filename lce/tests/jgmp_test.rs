@@ -148,6 +148,10 @@ fn test_jgmp_save_load_checkpoint() {
     let dev = Device::Cpu;
     let mut featurizer = JgmpFeaturizer::new(32);
     featurizer.get_or_register_join("t.id = mi.movie_id");
+    featurizer.record_trained_features(
+        &["t".to_string(), "mi".to_string()],
+        &["t.id = mi.movie_id".to_string()],
+    );
 
     let jgmp_cfg = JgmpModelConfig {
         num_tables: featurizer.num_tables(),
@@ -193,6 +197,10 @@ fn test_jgmp_save_load_checkpoint() {
 fn test_jgmp_inference_end_to_end() {
     let mut jgmp_feat = JgmpFeaturizer::new(64);
     jgmp_feat.get_or_register_join("t.id = ci.movie_id");
+    jgmp_feat.record_trained_features(
+        &["t".to_string(), "ci".to_string()],
+        &["t.id = ci.movie_id".to_string()],
+    );
 
     let jgmp_cfg = JgmpModelConfig {
         num_tables: jgmp_feat.num_tables(),
@@ -243,6 +251,10 @@ fn test_jgmp_cache_and_clear() {
     jgmp_feat.register_alias("t", "title");
     jgmp_feat.register_alias("ci", "cast_info");
     jgmp_feat.get_or_register_join("t.id = ci.movie_id");
+    jgmp_feat.record_trained_features(
+        &["t".to_string(), "ci".to_string()],
+        &["t.id = ci.movie_id".to_string()],
+    );
 
     let jgmp_cfg = JgmpModelConfig {
         num_tables: jgmp_feat.num_tables(),

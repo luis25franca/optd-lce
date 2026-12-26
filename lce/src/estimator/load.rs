@@ -8,9 +8,9 @@ use crate::model::{AnyModel, ModelConfig, ModelType};
 
 use super::CardinalityEstimator;
 use super::config::{
-    BitmapType, CHECKPOINT_FORMAT_VERSION, Checkpoint, EstimatorConfig, LossType, SubplanQuery,
-    default_device, default_enable_cache, default_flow_mse_weight, default_flow_weight,
-    default_loss_type, default_selfsupervised_factor,
+    BitmapType, CHECKPOINT_FORMAT_VERSION, Checkpoint, LossType, SubplanQuery, default_device,
+    default_enable_cache, default_flow_mse_weight, default_flow_weight, default_loss_type,
+    default_selfsupervised_factor,
 };
 
 fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: BitmapType) {
@@ -27,51 +27,6 @@ fn configure_featurizer_bitmaps(feat_cfg: &mut FeaturizerConfig, bitmap_type: Bi
             feat_cfg.sample_bitmap = false;
             feat_cfg.join_bitmap = false;
         }
-    }
-}
-
-fn load_cold_start_graph_state(
-    path: &Path,
-    bitmap_size: usize,
-) -> Result<(JgmpFeaturizer, Featurizer, ModelConfig), Box<dyn std::error::Error>> {
-    if path.exists() {
-        let content = std::fs::read_to_string(path)?;
-        let ckpt: Checkpoint = serde_json::from_str(&content)?;
-        if ckpt.format_version != CHECKPOINT_FORMAT_VERSION {
-            return Err(format!(
-                "unsupported checkpoint format version {} (expected {CHECKPOINT_FORMAT_VERSION}); please retrain the checkpoint",
-                ckpt.format_version
-            )
-            .into());
-        }
-        let mut jf = ckpt
-            .jgmp_featurizer
-            .unwrap_or_else(|| JgmpFeaturizer::new(bitmap_size));
-        jf.bitmap_size = bitmap_size;
-        for (alias, table) in &ckpt.featurizer.aliases {
-            jf.register_alias(alias, table);
-        }
-        for table in &ckpt.featurizer.tables {
-            jf.register_table(table);
-        }
-        for j in &ckpt.featurizer.seen_joins {
-            jf.get_or_register_join(j);
-        }
-        jf.reload_samples();
-        let mut df = Featurizer::from_state(ckpt.featurizer, FeaturizerConfig::default());
-        df.init_feature_mapping();
-        df.seen_tabs.clear();
-        df.seen_joins.clear();
-        df.seen_preds.clear();
-        df.seen_like_preds.clear();
-        df.check_experience = true;
-        Ok((jf, df, ckpt.model_cfg))
-    } else {
-        let mut jf = JgmpFeaturizer::new(bitmap_size);
-        jf.reload_samples();
-        let mut df = Featurizer::new(FeaturizerConfig::default());
-        df.init_feature_mapping();
-        Ok((jf, df, ModelConfig::default()))
     }
 }
 
@@ -329,48 +284,6 @@ impl CardinalityEstimator {
         ))
     }
 
-    /// Load featurizer from checkpoint and instantiate a Tiny-MSCN.
-    pub fn load_cold_start_tiny(
-        path: impl AsRef<Path>,
-        bitmap_type: BitmapType,
-        hid_units: i64,
-        num_layers: i64,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::load_cold_start_custom(path, bitmap_type, Some(hid_units), Some(num_layers))
-    }
-
-    /// Load featurizer structure and instantiate a fresh JGMP neural network (cold start).
-    pub fn load_cold_start_jgmp(
-        path: impl AsRef<Path>,
-        bitmap_size: usize,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let (jgmp_feat, dummy_feat, mut model_cfg) =
-            load_cold_start_graph_state(path.as_ref(), bitmap_size)?;
-
-        let num_tables = jgmp_feat.num_tables();
-        let num_joins = jgmp_feat.num_joins().max(256);
-        let jgmp_cfg = model_cfg
-            .jgmp_cfg
-            .unwrap_or_else(|| crate::jgmp_model::JgmpModelConfig {
-                num_tables,
-                num_joins,
-                bitmap_size,
-                ..Default::default()
-            });
-
-        let jgmp_model = crate::jgmp_model::JgmpModel::new(jgmp_cfg.clone(), default_device());
-        model_cfg.model_type = ModelType::Jgmp;
-        model_cfg.jgmp_cfg = Some(jgmp_cfg);
-
-        Ok(Self::from_default_parts(
-            AnyModel::Jgmp(jgmp_model),
-            dummy_feat,
-            Some(jgmp_feat),
-            model_cfg,
-            0.0,
-        ))
-    }
-
     /// Instantiate a cold-start MSCN estimator directly from a prepared `Featurizer`.
     pub fn new_cold_start_from_featurizer(
         mut featurizer: Featurizer,
@@ -555,38 +468,6 @@ impl CardinalityEstimator {
             model_cfg,
             0.0,
         )
-    }
-
-    /// Train a default model and save it to `path` if the checkpoint does not exist.
-    pub fn load_or_train(
-        path: impl AsRef<Path>,
-        bitmap_type: BitmapType,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let path = path.as_ref();
-        if path.exists() {
-            return Self::load(path, bitmap_type);
-        }
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        if crate::is_lce_verbose() {
-            eprintln!(
-                "[LCE] No checkpoint found at {:?}; training default model",
-                path
-            );
-        }
-
-        let mut cfg = EstimatorConfig::default();
-        configure_featurizer_bitmaps(&mut cfg.featurizer, bitmap_type);
-
-        let estimator = Self::train(cfg)?;
-        estimator.save(path)?;
-        if crate::is_lce_verbose() {
-            eprintln!("[LCE] Saved trained model to {:?}", path);
-        }
-        Ok(estimator)
     }
 
     /// Save just the weights in candle's safetensors format.

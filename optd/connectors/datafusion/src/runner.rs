@@ -121,6 +121,8 @@ pub struct OptdRunner {
     #[cfg(feature = "lce")]
     estimate_recorder: Mutex<Option<optd_core::lce::EstimateRecorder>>,
     #[cfg(feature = "lce")]
+    last_query_context: Mutex<Option<QueryContext>>,
+    #[cfg(feature = "lce")]
     lce_runtime: Mutex<Option<Arc<optd_core::lce::LceRuntime>>>,
 }
 
@@ -194,6 +196,8 @@ impl OptdRunner {
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
             #[cfg(feature = "lce")]
+            last_query_context: Mutex::new(None),
+            #[cfg(feature = "lce")]
             lce_runtime: Mutex::new(None),
         }
     }
@@ -211,6 +215,8 @@ impl OptdRunner {
             query_history: None,
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
+            #[cfg(feature = "lce")]
+            last_query_context: Mutex::new(None),
             #[cfg(feature = "lce")]
             lce_runtime: Mutex::new(None),
         }
@@ -237,6 +243,8 @@ impl OptdRunner {
             query_history: None,
             #[cfg(feature = "lce")]
             estimate_recorder: Mutex::new(None),
+            #[cfg(feature = "lce")]
+            last_query_context: Mutex::new(None),
             #[cfg(feature = "lce")]
             lce_runtime: Mutex::new(None),
         }
@@ -272,6 +280,31 @@ impl OptdRunner {
             .estimate_recorder
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = recorder;
+    }
+
+    /// Takes the `QueryContext` captured during the most recent `plan_and_execute_sql` call
+    /// (retained for both succeeding and failing queries when an estimate recorder is attached).
+    #[cfg(feature = "lce")]
+    pub fn take_last_query_context(&self) -> Option<QueryContext> {
+        self.last_query_context
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(feature = "lce")]
+    fn stash_query_context_if_recording(&self, ctx: &QueryContext) {
+        let has_recorder = self
+            .estimate_recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        if has_recorder {
+            *self
+                .last_query_context
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ctx.clone());
+        }
     }
 
     /// Attaches an isolated per-runner [`optd_core::lce::LceRuntime`] for all optimizations.
@@ -370,6 +403,13 @@ impl OptdRunner {
         let failed = |msg: String| {
             DFSqlLogicTestError::DataFusion(datafusion::error::DataFusionError::Execution(msg))
         };
+        #[cfg(feature = "lce")]
+        {
+            *self
+                .last_query_context
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
         let opt_start = std::time::Instant::now();
         let logical = self
             .parse_logical_plan(sql)
@@ -380,32 +420,32 @@ impl OptdRunner {
             .await
             .map_err(|e| failed(e.to_string()))?;
         let state = self.session.state();
-        let physical_plan = if self.physical_planning_enabled() {
-            match to_physical_plan(&planned_query, &self.session).await {
-                Ok(plan) => DefaultPhysicalPlanner::default()
-                    .optimize_physical_plan(plan, &state, |_, _| {})
-                    .map_err(DFSqlLogicTestError::DataFusion)?,
-                Err(ToPhysicalError::Unsupported(_)) => {
-                    let df_logical = to_logical_plan(&planned_query, &self.session)
-                        .await
-                        .map_err(|e| failed(e.to_string()))?;
-                    state
-                        .create_physical_plan(&df_logical)
-                        .await
-                        .map_err(DFSqlLogicTestError::DataFusion)?
+        let physical_plan_res = async {
+            if self.physical_planning_enabled() {
+                match to_physical_plan(&planned_query, &self.session).await {
+                    Ok(plan) => {
+                        return DefaultPhysicalPlanner::default()
+                            .optimize_physical_plan(plan, &state, |_, _| {})
+                            .map_err(DFSqlLogicTestError::DataFusion);
+                    }
+                    Err(ToPhysicalError::Unsupported(_)) => {}
+                    Err(e) => return Err(failed(e.to_string())),
                 }
-                Err(e) => return Err(failed(e.to_string())),
             }
-        } else {
             let df_logical = to_logical_plan(&planned_query, &self.session)
                 .await
                 .map_err(|e| failed(e.to_string()))?;
             state
                 .create_physical_plan(&df_logical)
                 .await
-                .map_err(DFSqlLogicTestError::DataFusion)?
-        };
+                .map_err(DFSqlLogicTestError::DataFusion)
+        }
+        .await;
         let opt_time = opt_start.elapsed();
+
+        #[cfg(feature = "lce")]
+        self.stash_query_context_if_recording(&planned_query.query);
+        let physical_plan = physical_plan_res?;
 
         let exec_start = std::time::Instant::now();
         let batches = collect(Arc::clone(&physical_plan), state.task_ctx())
@@ -742,6 +782,12 @@ impl OptdRunner {
             }
         };
         #[cfg(feature = "lce")]
+        let has_recorder = self
+            .estimate_recorder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        #[cfg(feature = "lce")]
         let mut opt = opt;
         #[cfg(feature = "lce")]
         if let Some(recorder) = self
@@ -761,6 +807,19 @@ impl OptdRunner {
         {
             opt.analyses.set_lce_runtime(Some(runtime));
         }
+        #[cfg(feature = "lce")]
+        {
+            let run_res = default_pass_manager().run(&mut opt);
+            if has_recorder && run_res.is_err() {
+                *self
+                    .last_query_context
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(opt.query.clone());
+            }
+            run_res.map_err(|e| TryViaIrError::Failed(e.to_string()))?;
+            Ok(opt.into_planned_query())
+        }
+        #[cfg(not(feature = "lce"))]
         optimize(opt).map_err(|e| TryViaIrError::Failed(e.to_string()))
     }
 

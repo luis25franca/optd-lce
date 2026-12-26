@@ -56,9 +56,19 @@ fn run_jgmp_mse_epoch(
     }
     let mut indices: Vec<usize> = (0..graphs.len()).collect();
     crate::training::shuffle(&mut indices);
+    let mut rng = rand::thread_rng();
     for chunk in indices.chunks(batch_size.max(1)) {
-        let chunk_graphs: Vec<&crate::jgmp_featurizer::JgmpGraph> =
-            chunk.iter().map(|&i| &graphs[i]).collect();
+        let dropped: Vec<crate::jgmp_featurizer::JgmpGraph> = chunk
+            .iter()
+            .map(|&i| {
+                crate::jgmp_training::dropout_unknown_ids(
+                    &graphs[i],
+                    crate::jgmp_training::UNKNOWN_DROPOUT_P,
+                    &mut rng,
+                )
+            })
+            .collect();
+        let chunk_graphs: Vec<&crate::jgmp_featurizer::JgmpGraph> = dropped.iter().collect();
         if let Ok(batch) =
             crate::jgmp_featurizer::JgmpBatch::from_graphs(&chunk_graphs, num_joins, dev)
             && let Ok(preds) = model.forward_jgmp(&batch)
@@ -933,12 +943,32 @@ impl CardinalityEstimator {
                 self.featurizer
                     .record_experienced_subplan(&s.tables, &s.joins, &s.predicates);
                 if let Some(ref mut jf) = self.jgmp_featurizer {
+                    let max_tables = self
+                        .model_cfg
+                        .jgmp_cfg
+                        .as_ref()
+                        .map(|c| c.num_tables)
+                        .unwrap_or(usize::MAX);
+                    let max_joins = self
+                        .model_cfg
+                        .jgmp_cfg
+                        .as_ref()
+                        .map(|c| c.num_joins)
+                        .unwrap_or(usize::MAX);
                     for t in &s.tables {
-                        jf.register_table(t);
+                        if jf.table_to_id.contains_key(&t.to_lowercase())
+                            || jf.id_to_table.len() < max_tables
+                        {
+                            jf.register_table(t);
+                        }
                     }
                     for j in &s.joins {
-                        jf.register_join_with_fk_expansion(j);
+                        let canon = jf.canonicalize_join(j);
+                        if jf.join_to_id.contains_key(&canon) || jf.id_to_join.len() < max_joins {
+                            jf.register_join_with_fk_expansion(j);
+                        }
                     }
+                    jf.record_trained_features(&s.tables, &s.joins);
                     if jf.selected_sample_indices.is_empty() && !s.predicates.is_empty() {
                         for t in &s.tables {
                             let local = jf.extract_local_predicates(&s.tables, t, &s.predicates);

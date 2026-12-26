@@ -263,15 +263,12 @@ fn cardinality_profile(
     {
         return Ok(profile);
     }
-    let profile = analyses
+    analyses
         .get::<CardinalityEstimationV1>(ctx, op)
         .map_err(|err| OptimizeError::PassError {
             pass: "CostModel",
             message: err.to_string(),
-        })?;
-    #[cfg(feature = "lce")]
-    crate::lce::record_v1_estimate_if_recording(ctx, analyses, op, profile.rows.value);
-    Ok(profile)
+        })
 }
 
 fn row_materialization_cost(profile: &CardinalityProfile) -> f64 {

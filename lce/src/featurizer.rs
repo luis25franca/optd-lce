@@ -167,11 +167,43 @@ impl PredicateValue {
 // Feature output
 // ---------------------------------------------------------------------------
 
+/// Strips trailing self-join instance suffix (`_2`, `_3`, ...) from a table alias before `.`
+/// only when `base` is present in `known_tables`, preserving table names that genuinely end
+/// in digits (e.g. `sales_2024.k` and `sales_2025.k` stay distinct when `sales` is absent).
+pub fn strip_col_instance_digits_with_tables(col: &str, known_tables: &HashSet<String>) -> String {
+    let col = col.trim();
+    if let Some((alias, col_name)) = col.rsplit_once('.') {
+        if let Some((prefix, suffix)) = alias.rsplit_once('_')
+            && !prefix.is_empty()
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && known_tables.contains(prefix)
+        {
+            return format!("{prefix}.{col_name}");
+        }
+        format!("{alias}.{col_name}")
+    } else {
+        col.to_string()
+    }
+}
+
+/// Strips trailing self-join instance suffixes on each side of a join equality only when
+/// the unsuffixed base table exists in `known_tables`.
+pub fn strip_join_instance_digits_with_tables(
+    join: &str,
+    known_tables: &HashSet<String>,
+) -> String {
+    join.split('=')
+        .map(|s| strip_col_instance_digits_with_tables(s, known_tables))
+        .collect::<Vec<_>>()
+        .join("=")
+}
+
 /// Strips trailing instance digits only from the table alias before `.` on a column reference,
 /// preserving digits in column names (e.g. `t_2.k1` -> `t.k1`, `t1.k2` -> `t.k2`, `t.k1` -> `t.k1`).
 pub fn strip_col_instance_digits(col: &str) -> String {
     let col = col.trim();
-    if let Some((alias, col_name)) = col.split_once('.') {
+    if let Some((alias, col_name)) = col.rsplit_once('.') {
         let norm_alias = if let Some((prefix, suffix)) = alias.rsplit_once('_')
             && !prefix.is_empty()
             && !suffix.is_empty()
@@ -512,9 +544,7 @@ impl Featurizer {
             .split('=')
             .map(|jt| {
                 let jt = jt.replace(' ', "");
-                let mut jsplits = jt.splitn(2, '.');
-                let alias = jsplits.next().unwrap_or("");
-                let col = jsplits.next().unwrap_or("");
+                let (alias, col) = jt.rsplit_once('.').unwrap_or((jt.as_str(), ""));
                 let real_table = self
                     .aliases
                     .get(alias)
@@ -600,15 +630,13 @@ impl Featurizer {
         let mut real_col_idxs: HashMap<String, usize> = HashMap::new();
         let mut ridx = 0usize;
         for col_name in &all_cols {
-            let col_splits: Vec<&str> = col_name.splitn(2, '.').collect();
-            if col_splits.len() < 2 {
+            let Some((col_alias, bare_col)) = col_name.rsplit_once('.') else {
                 continue;
-            }
-            let col_alias = col_splits[0];
+            };
             if !self.aliases.contains_key(col_alias) {
                 continue;
             }
-            let real_col = format!("{}.{}", self.aliases[col_alias], col_splits[1]);
+            let real_col = format!("{}.{}", self.aliases[col_alias], bare_col);
             let idx = if let Some(&existing) = real_col_idxs.get(&real_col) {
                 existing
             } else {
@@ -723,7 +751,7 @@ impl Featurizer {
     /// to the canonical key present in `self.column_stats`, if available.
     pub fn resolve_pred_col(&self, raw_col: &str) -> String {
         let col = if !self.cfg.feat_separate_alias && !self.cfg.db_name.contains("synth") {
-            strip_col_instance_digits(raw_col)
+            strip_col_instance_digits_with_tables(raw_col, &self.tables)
         } else {
             raw_col.to_string()
         };
@@ -732,7 +760,7 @@ impl Featurizer {
             return col;
         }
 
-        if let Some((raw_prefix, raw_col_name)) = raw_col.split_once('.') {
+        if let Some((raw_prefix, raw_col_name)) = raw_col.rsplit_once('.') {
             let resolved_raw = self
                 .aliases
                 .get(raw_prefix)
@@ -744,7 +772,7 @@ impl Featurizer {
             }
         }
 
-        if let Some((prefix, col_name)) = col.split_once('.') {
+        if let Some((prefix, col_name)) = col.rsplit_once('.') {
             // Forward lookup: alias -> real table name (e.g., t -> title)
             if let Some(real_table) = self.aliases.get(prefix) {
                 let candidate = format!("{}.{}", real_table, col_name);
@@ -807,7 +835,7 @@ impl Featurizer {
         for j in joins {
             let real_j = self.join_str_to_real_join(j);
             let key_join = if !self.cfg.feat_separate_alias {
-                let norm_join = strip_join_instance_digits(&real_j);
+                let norm_join = strip_join_instance_digits_with_tables(&real_j, &self.tables);
                 let mut keys: Vec<&str> = norm_join.split('=').collect();
                 keys.sort();
                 keys.join(",")
@@ -1033,7 +1061,7 @@ impl Featurizer {
         let mut jfeats = vec![0.0f32; self.join_features_len];
 
         let join_str2 = if !self.cfg.feat_separate_alias {
-            strip_join_instance_digits(&join_str)
+            strip_join_instance_digits_with_tables(&join_str, &self.tables)
         } else {
             join_str.clone()
         };
@@ -1113,21 +1141,25 @@ impl Featurizer {
         let filter_preds_for_table = |target: &str, real_t: &str| -> Vec<Predicate> {
             let mut out = Vec::new();
             for p in predicates {
-                let parts: Vec<&str> = p.column.split('.').collect();
-                if parts.len() == 2 || p.operator.eq_ignore_ascii_case("or") {
-                    if parts[0] == target {
+                let owner_opt = if p.operator.eq_ignore_ascii_case("or") {
+                    Some(p.column.as_str())
+                } else {
+                    p.column.rsplit_once('.').map(|(tbl, _)| tbl)
+                };
+                if let Some(owner) = owner_opt {
+                    if owner == target {
                         out.push(p.clone());
-                    } else if !table_alias_set.contains(parts[0]) {
+                    } else if !table_alias_set.contains(owner) {
                         let pred_real = self
                             .aliases
-                            .get(parts[0])
+                            .get(owner)
                             .map(String::as_str)
-                            .unwrap_or_else(|| crate::resolve_table_alias(parts[0]));
+                            .unwrap_or_else(|| crate::resolve_table_alias(owner));
                         if pred_real == real_t {
                             out.push(p.clone());
                         }
                     }
-                } else if parts.len() == 1 && tables.len() == 1 {
+                } else if tables.len() == 1 {
                     out.push(p.clone());
                 }
             }
@@ -1196,7 +1228,8 @@ impl Featurizer {
                 for j in joins {
                     let real_j = self.join_str_to_real_join(j);
                     let key_join = if !self.cfg.feat_separate_alias {
-                        let norm_join = strip_join_instance_digits(&real_j);
+                        let norm_join =
+                            strip_join_instance_digits_with_tables(&real_j, &self.tables);
                         let mut keys: Vec<&str> = norm_join.split('=').collect();
                         keys.sort();
                         keys.join(",")
@@ -1250,12 +1283,11 @@ impl Featurizer {
                 for join_str in joins {
                     for raw_side in join_str.split('=') {
                         let raw_side = raw_side.trim().trim_matches('"');
-                        let parts: Vec<&str> = raw_side.split('.').collect();
-                        if parts.len() < 2 {
+                        let Some((raw_alias, col_name)) = raw_side.rsplit_once('.') else {
                             continue;
-                        }
-                        let raw_alias = parts[0].trim();
-                        let col_name = parts[1].trim().to_string();
+                        };
+                        let raw_alias = raw_alias.trim();
+                        let col_name = col_name.trim().to_string();
                         let table_name = alias_to_real
                             .get(raw_alias)
                             .cloned()
@@ -1876,5 +1908,26 @@ mod tests {
         );
         assert_eq!(strip_col_instance_digits("t_2.k1"), "t.k1");
         assert_eq!(strip_col_instance_digits("t1.k2"), "t.k2");
+
+        let mut known = HashSet::new();
+        known.insert("title".to_string());
+        known.insert("sales_2024".to_string());
+        known.insert("sales_2025".to_string());
+        assert_eq!(
+            strip_col_instance_digits_with_tables("title_2.id", &known),
+            "title.id"
+        );
+        assert_eq!(
+            strip_col_instance_digits_with_tables("sales_2024.k", &known),
+            "sales_2024.k"
+        );
+        assert_eq!(
+            strip_col_instance_digits_with_tables("sales_2025.k", &known),
+            "sales_2025.k"
+        );
+        assert_ne!(
+            strip_join_instance_digits_with_tables("sales_2024.k = dim.k", &known),
+            strip_join_instance_digits_with_tables("sales_2025.k = dim.k", &known)
+        );
     }
 }
